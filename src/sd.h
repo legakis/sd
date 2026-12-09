@@ -5676,14 +5676,14 @@ class fraction_info {
                           parse_block **restrained_concept_p = (parse_block **) 0) THROW_DECL;
 
    // This one is in sdmoves.cpp
-   fracfrac get_fracs_for_this_part();
+   fracfrac get_fracs_for_this_part() const;
 
-   uint32_t rplacstart(uint32_t base)
+   uint32_t rplacstart(uint32_t base) const
    {
       return (base & ~PAIR_MASK_START) | (m_do_last_half_of_first_part & PAIR_MASK_START);
    }
 
-   uint32_t rplacend(uint32_t base)
+   uint32_t rplacend(uint32_t base) const
    {
       return (base & ~PAIR_MASK_END) | (m_do_half_of_last_part & PAIR_MASK_END);
    }

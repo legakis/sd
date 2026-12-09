@@ -118,7 +118,8 @@ public:
       bool show,
       bool show_verify,
       bool only_want_extension,
-      bool can_cache_completed = false);
+      bool can_cache_completed = false,
+      bool for_space = false);
 
    int match_user_input_legacy(
       int which_commands,
@@ -132,14 +133,16 @@ public:
       bool show,
       bool show_verify,
       bool only_want_extension,
-      bool can_cache_completed = false);
+      bool can_cache_completed = false,
+      bool for_space = false);
 
    int match_user_input_verify(
       int which_commands,
       bool show,
       bool show_verify,
       bool only_want_extension,
-      bool can_cache_completed = false);
+      bool can_cache_completed = false,
+      bool for_space = false);
 
    // These are used for allocating and "garbage collecting" blocks dynamically.
    // If this were not a singleton object, these two fields would have to be declared static,

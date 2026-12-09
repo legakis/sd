@@ -719,7 +719,7 @@ static bool get_user_input(const char *prompt, int which)
       }
       else if (c == ' ' || c == '-') {
          // Extend only to one space or hyphen, inclusive.
-         matches = matcher.match_user_input(which, false, false, true, true);
+         matches = matcher.match_user_input(which, false, false, true, true, true);
          p = matcher.m_echo_stuff;
 
          if (*p) {

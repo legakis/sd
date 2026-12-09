@@ -1564,7 +1564,8 @@ void ui_utils::print_recurse(parse_block *thing, int print_recurse_arg)
             // we will put it in parens.  This is needed to disambiguate
             // this situation from the use of "twice" before the entire
             // "interlace".
-            if (deferred_concept_paren == 0) deferred_concept_paren = 2;
+            if (!deferred_concept && deferred_concept_paren == 0)
+               deferred_concept_paren = 2;
          }
          else {
             const call_with_name *target_call = (call_with_name *) 0;
@@ -1628,8 +1629,11 @@ void ui_utils::print_recurse(parse_block *thing, int print_recurse_arg)
                comma_after_next_concept = 0;
                did_concept = false;
 
-               // If there is another concept, we need parens.
-               if (next_cptr->concept_ptr->kind > marker_end_of_list) deferred_concept_paren |= 1;
+               // If there is another concept, we need parens (except for
+               // concept_sequential, which prints its own parens).
+               if (next_cptr->concept_ptr->kind > marker_end_of_list &&
+                   next_cptr->concept_ptr->kind != concept_sequential)
+                  deferred_concept_paren |= 1;
 
                if (deferred_concept_paren == 3) writestuff("(");
                if (deferred_concept_paren) writestuff("(");

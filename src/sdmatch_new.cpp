@@ -465,7 +465,9 @@ struct MatcherTrieBank {
    PrefixTrie level_pd_concept_trie;
    PrefixTrie all_pd_concept_trie;
    PrefixTrie call_trie;
+   PrefixTrie postfix_repeat_trie;
 
+   const concept_descriptor *conc_sequential;
    const concept_descriptor *wrapper_descs[WRAP_COUNT];
 
    int call_menu_counts[call_list_extent];
@@ -506,9 +508,11 @@ struct MatcherTrieBank {
       level_pd_concept_trie.clear();
       all_pd_concept_trie.clear();
       call_trie.clear();
+      postfix_repeat_trie.clear();
       for (int i = 0; i < call_list_extent; i++) {
          call_menu_counts[i] = 0;
       }
+      conc_sequential = nullptr;
       for (int i = 0; i < WRAP_COUNT; i++) wrapper_descs[i] = nullptr;
       circcer_count = 0;
       all_concept_count = 0;
@@ -1565,6 +1569,30 @@ void build_concept_trie_from_list(
    bld_finish_into(sc, pools, t);
 }
 
+void build_postfix_repeat_trie(
+   BuildScratch &sc,
+   PoolStorage &pools,
+   const NewParserVocab &vocab,
+   MatcherTrieBank &bank,
+   const std::vector<int> &clist)
+{
+   bld_begin(sc);
+   uint32_t seq = 0;
+   for (int cidx : clist) {
+      const concept_descriptor *c = &vocab.concept_descriptors[cidx];
+      bool is_repeat =
+         (c->kind == concept_n_times_const && (c->arg2 == 2 || c->arg2 == 3)) ||
+         (c->kind == concept_n_times && c->arg1 == 1);
+      if (!is_repeat) continue;
+      CompiledItem item;
+      item.kind = ui_concept_select;
+      item.concept_ptr = c;
+      item.init_yield = 1;
+      compile_pattern_into_trie(sc, item, c->name, 1, seq++, true, false);
+   }
+   bld_finish_into(sc, pools, bank.postfix_repeat_trie);
+}
+
 void build_call_trie(
    BuildScratch &sc,
    PoolStorage &pools,
@@ -1850,12 +1878,16 @@ void merge_prebound_into_opts(
 // 3. Span chart, AST, channels, and completion aggregation
 // =========================================================================
 //
-// Matches are tracked in two channels so silent spelling aliases never
-// interfere with canonical Tab/Space completion or '?'/'!' listings:
-//   CH_CANON   - Canonical syntax (visible in menus, Tab, Space, '?'/'!').
+// Matches are tracked in three channels so new syntax and silent spelling
+// aliases never interfere with legacy Tab/Space completion:
+//   CH_CANON   - Legacy canonical syntax (visible in menus, Tab, Space, '?').
+//   CH_UNBRACK - New-syntax parses (parenthesized/bracketed groups, ';',
+//                postfix 'twice'/'thrice'/'<N> times').
+//                Used when CH_CANON has no match, when Enter beats CH_CANON
+//                on yield, or to permit trailing Space after an exact match.
 //   CH_SILENT  - Spelling aliases ("ahso", "zigzag", comma separators, etc.).
 //                Accepted on Enter or when no canonical match exists, never
-//                polluting canonical completion LCPs or '?'/'!' listings.
+//                polluting canonical completion LCPs or '?' listings.
 //
 // Yield tie-breaking:
 //   Every parse carries a small non-negative yield depth (0 = preferred).
@@ -1877,17 +1909,25 @@ struct AstNode {
 
 enum ChannelKind : uint8_t {
    CH_CANON = 0,
-   CH_SILENT = 1,
-   CH_COUNT = 2
+   CH_UNBRACK = 1,
+   CH_SILENT = 2,
+   CH_COUNT = 3
 };
 
 static const ChannelKind kAllChannels[CH_COUNT] = {
-   CH_CANON, CH_SILENT
+   CH_CANON, CH_UNBRACK, CH_SILENT
 };
 
 ChannelKind combine_channel_silent_first(ChannelKind a, ChannelKind b)
 {
-   return (a == CH_SILENT || b == CH_SILENT) ? CH_SILENT : CH_CANON;
+   if (a == CH_SILENT || b == CH_SILENT) return CH_SILENT;
+   if (a == CH_UNBRACK || b == CH_UNBRACK) return CH_UNBRACK;
+   return CH_CANON;
+}
+
+ChannelKind combine_new_syntax_channel(ChannelKind a, ChannelKind b)
+{
+   return (a == CH_SILENT || b == CH_SILENT) ? CH_SILENT : CH_UNBRACK;
 }
 
 // Best (lowest-yield) exact parse seen so far.
@@ -1923,6 +1963,7 @@ struct SpanChannelSummary : public BestExact {
 
 struct SpanOutcome {
    int end_pos;
+   bool is_sequential;
    SpanChannelSummary ch[CH_COUNT];
 };
 
@@ -2005,6 +2046,7 @@ struct ShowChartItem {
    bool is_parse_direct;
    bool ends_at_call;
    bool from_call;
+   bool is_bare_seq;
    uint32_t ast_idx;
    std::string full_ext;
 
@@ -2014,6 +2056,7 @@ struct ShowChartItem {
       is_parse_direct(false),
       ends_at_call(false),
       from_call(false),
+      is_bare_seq(false),
       ast_idx(NO_AST)
    {}
 };
@@ -2055,11 +2098,20 @@ struct ShowSpliceFrame {
 };
 
 // Chart nonterminals (memoized per start position in input):
-//   NT_CALL_EXPR      ::= <call trie> | <parse-direct concept> NT_CALL_EXPR
+//   NT_CALL_SEQ       ::= NT_CALL_EXPR (';' NT_CALL_SEQ)?
+//   NT_CALL_EXPR      ::= NT_CORE_CALL | <parse-direct concept> NT_CALL_EXPR
+//   NT_CORE_CALL      ::= <call trie> PostfixRepeat?
+//                       | '(' NT_CALL_SEQ ')' PostfixRepeat?
+//                       | '[' NT_CALL_SEQ ']' PostfixRepeat?
+//   PostfixRepeat     ::= 'twice' | 'thrice' | <N> 'times'
 //   NT_TOP_CONCEPT_SEQ::= <any concept> (NT_TOP_CONCEPT_SEQ)?
+//   NT_WORK_ALL_TAIL  ::= <parse-direct concept>+ 'all' NT_CALL_EXPR
 enum ChartNT : uint8_t {
-   NT_CALL_EXPR = 0,
+   NT_CALL_SEQ = 0,
+   NT_CALL_EXPR,
+   NT_CORE_CALL,
    NT_TOP_CONCEPT_SEQ,
+   NT_WORK_ALL_TAIL,
    NT_COUNT
 };
 
@@ -2072,6 +2124,14 @@ struct SpanEntry {
    ShowLists shows;
 
    SpanEntry() : gen_id(0), computed(false), in_progress(false) {}
+
+   bool has_outcome_at(int pos) const
+   {
+      for (const SpanOutcome &o : outcomes) {
+         if (o.end_pos == pos) return true;
+      }
+      return false;
+   }
 
    void reset_for_gen(uint32_t g)
    {
@@ -2092,6 +2152,7 @@ struct ChartWorkspace {
    int call_menu;
    bool showing;
    bool can_cache_completed;
+   bool for_space;
    bool allow_all_concepts;
    int max_direction_kind;
    uint32_t cur_gen;
@@ -2107,6 +2168,7 @@ struct ChartWorkspace {
       call_menu(0),
       showing(false),
       can_cache_completed(false),
+      for_space(false),
       allow_all_concepts(false),
       max_direction_kind(0),
       cur_gen(0)
@@ -2120,6 +2182,7 @@ struct ChartWorkspace {
       int menu,
       bool show,
       bool cache_comp,
+      bool space_key,
       bool allow_all,
       int max_dir)
    {
@@ -2130,6 +2193,7 @@ struct ChartWorkspace {
       call_menu = menu;
       showing = show;
       can_cache_completed = cache_comp;
+      for_space = space_key;
       allow_all_concepts = allow_all;
       max_direction_kind = max_dir;
       cur_gen++;
@@ -2392,15 +2456,40 @@ SpanChannelSummary wrap_summary(
    return ns;
 }
 
+// Two-subcall concept c applied to pair of parses (l, r).
+SpanChannelSummary pair_summary(
+   ChartWorkspace &ws,
+   const concept_descriptor *c,
+   const call_conc_option_state &opts,
+   RankKey rank,
+   const SpanChannelSummary &l,
+   const SpanChannelSummary &r,
+   uint8_t y_add)
+{
+   SpanChannelSummary ns;
+   ns.exact_min_yield =
+      add_yield(y_add, add_yield(l.exact_min_yield, r.exact_min_yield));
+   ns.min_yield_count = mul_tie_cnt(l.min_yield_count, r.min_yield_count);
+   ns.exact_count = sat_mul_u32(l.exact_count, r.exact_count);
+   ns.indent = l.indent || r.indent;
+   ns.primary_ast = ws.make_wrap(
+      c, opts, l.primary_ast, r.primary_ast, ns.indent, rank);
+   return ns;
+}
+
 SpanOutcome *find_or_add_outcome(
    std::vector<SpanOutcome> &list,
-   int end_pos)
+   int end_pos,
+   bool is_sequential)
 {
    for (SpanOutcome &o : list) {
-      if (o.end_pos == end_pos) return &o;
+      if (o.end_pos == end_pos && o.is_sequential == is_sequential) {
+         return &o;
+      }
    }
    SpanOutcome o;
    o.end_pos = end_pos;
+   o.is_sequential = is_sequential;
    for (int k = 0; k < CH_COUNT; k++) o.ch[k].clear();
    list.push_back(o);
    return &list.back();
@@ -2411,11 +2500,28 @@ void add_completed_outcome(
    std::vector<SpanOutcome> &list,
    ChannelKind ch,
    int end_pos,
+   bool is_sequential,
    const SpanChannelSummary &s)
 {
    if (!s.has_best()) return;
-   SpanOutcome *o = find_or_add_outcome(list, end_pos);
+   SpanOutcome *o = find_or_add_outcome(list, end_pos, is_sequential);
    merge_span_summary(ws, o->ch[ch], s);
+}
+
+void merge_outcomes_into(
+   const ChartWorkspace &ws,
+   std::vector<SpanOutcome> &dst,
+   const std::vector<SpanOutcome> &src,
+   bool preserve_sequential = true)
+{
+   for (const SpanOutcome &o : src) {
+      bool seq = preserve_sequential ? o.is_sequential : false;
+      for (ChannelKind ch : kAllChannels) {
+         if (o.ch[ch].has_best()) {
+            add_completed_outcome(ws, dst, ch, o.end_pos, seq, o.ch[ch]);
+         }
+      }
+   }
 }
 
 void ext_record_exact(
@@ -2522,6 +2628,63 @@ void ext_merge_from(
    dst.min_yield_count = orig_min_yc;
    merge_yield_pair(
       dst.min_yield, dst.min_yield_count, src.min_yield, src.min_yield_count);
+}
+
+// Arbitrate CH_CANON vs. CH_UNBRACK so extended syntax never clobbers canonical
+// Tab/Enter completions when both collapse into one outer channel.
+ChartExtAgg arbitrate_canon_unbrack(
+   const ChartWorkspace &ws,
+   const ChartExtAgg &col_canon,
+   const ChartExtAgg &col_unbrack,
+   bool can_cache_completed,
+   int user_bracket_depth = 0)
+{
+   ChartExtAgg active = col_canon;
+   const BestExact &canon_best = col_canon.best_exact;
+   const BestExact &unbrack_best = col_unbrack.best_exact;
+   if (col_unbrack.total_count > 0) {
+      if (col_canon.total_count == 0 ||
+          (!can_cache_completed &&
+           unbrack_best.valid() &&
+           (!canon_best.valid() ||
+            unbrack_best.exact_min_yield < canon_best.exact_min_yield))) {
+         ext_merge_from(ws, active, col_unbrack);
+      }
+      else if (active.lcp.empty() && col_unbrack.space_ok &&
+               col_unbrack.proper_count > 0 && user_bracket_depth <= 0) {
+         active.space_ok = true;
+         active.total_count = sat_add(active.total_count, col_unbrack.proper_count);
+      }
+   }
+   return active;
+}
+
+template <typename Fn>
+void for_each_collapsed_child_ext(
+   const ChartWorkspace &ws,
+   const SpanEntry &child,
+   ChannelKind base_out_ch,
+   Fn &&fn)
+{
+   ChartExtAgg main_ext = arbitrate_canon_unbrack(
+      ws, child.ext[CH_CANON], child.ext[CH_UNBRACK], ws.can_cache_completed);
+   if (main_ext.total_count > 0) fn(main_ext, base_out_ch);
+   if (child.ext[CH_SILENT].total_count > 0) fn(child.ext[CH_SILENT], CH_SILENT);
+}
+
+void merge_span_entry_into(
+   const ChartWorkspace &ws,
+   SpanEntry &dst,
+   const SpanEntry &src,
+   bool preserve_sequential = true)
+{
+   merge_outcomes_into(ws, dst.outcomes, src.outcomes, preserve_sequential);
+   for (int k = 0; k < CH_COUNT; k++) {
+      ext_merge_from(ws, dst.ext[k], src.ext[k]);
+   }
+   if (ws.showing) {
+      dst.shows.append(src.shows);
+   }
 }
 
 void add_node_summary_to_ext(
@@ -3480,6 +3643,30 @@ bool match_word_sep_at(
    return false;
 }
 
+bool match_literal_ci(
+   const char *user,
+   int pos,
+   int user_len,
+   const char *lit,
+   int &out_end,
+   std::string &out_rem_ext)
+{
+   int p = pos;
+   const char *lp = lit;
+   while (*lp && p < user_len) {
+      if (ascii_lower(user[p]) != ascii_lower(*lp)) return false;
+      p++;
+      lp++;
+   }
+   out_end = p;
+   if (*lp == '\0') {
+      out_rem_ext.clear();
+      return true;
+   }
+   out_rem_ext = lp;
+   return true;
+}
+
 const PrefixTrie &active_concept_trie(const ChartWorkspace &ws)
 {
    return ws.allow_all_concepts
@@ -3492,6 +3679,21 @@ const PrefixTrie &active_pd_concept_trie(const ChartWorkspace &ws)
    return ws.allow_all_concepts
           ? ws.bank->all_pd_concept_trie
           : ws.bank->level_pd_concept_trie;
+}
+
+bool check_sel_all_after_work(const ChartWorkspace &ws, uint32_t ast)
+{
+   uint32_t cur = ast;
+   for (int depth = 0; depth < 5 && cur != NO_AST; depth++) {
+      const AstNode &an = ws.ast_nodes[cur];
+      if (an.kind == ui_call_select) {
+         return an.opts.who.who[0] == selector_all;
+      }
+      if (an.kind != ui_concept_select) return false;
+      if (an.opts.who.who[0] == selector_all) return true;
+      cur = an.next_ast;
+   }
+   return false;
 }
 
 struct ConceptWrap {
@@ -3508,18 +3710,25 @@ void wrap_outcomes_with_concept(
    const ConceptWrap &w,
    const std::vector<SpanOutcome> &child_outcomes,
    std::vector<SpanOutcome> &dst_outcomes,
+   uint8_t extra_yield_if_sel_all = 0,
    SpanEntry *dst_se_for_exact = nullptr)
 {
    for (const SpanOutcome &co : child_outcomes) {
       for (ChannelKind cch : kAllChannels) {
          const SpanChannelSummary &cs = co.ch[cch];
          if (!cs.has_best()) continue;
+
+         uint8_t extra = (extra_yield_if_sel_all > 0 &&
+                          check_sel_all_after_work(ws, cs.primary_ast))
+                         ? extra_yield_if_sel_all
+                         : 0;
          SpanChannelSummary ns = wrap_summary(
             ws, w.concept_ptr, w.opts, w.rank, cs,
-            add_yield(w.base_yield, cs.exact_min_yield),
+            add_yield(w.base_yield, add_yield(cs.exact_min_yield, extra)),
             w.indent || cs.indent);
          ChannelKind out_ch = combine_channel_silent_first(cch, w.prefix_ch);
-         add_completed_outcome(ws, dst_outcomes, out_ch, co.end_pos, ns);
+         add_completed_outcome(
+            ws, dst_outcomes, out_ch, co.end_pos, co.is_sequential, ns);
          if (dst_se_for_exact && !ws.showing && co.end_pos == ws.user_len) {
             ext_record_exact_summary(ws, dst_se_for_exact->ext[out_ch], ns);
          }
@@ -3585,8 +3794,13 @@ void wrap_exts_with_concept(
       }
    };
 
-   for (ChannelKind cch : kAllChannels) {
-      apply_one(child.ext[cch], combine_channel_silent_first(cch, w.prefix_ch));
+   if (w.prefix_ch == CH_CANON) {
+      for (ChannelKind cch : kAllChannels) {
+         apply_one(child.ext[cch], cch);
+      }
+   }
+   else {
+      for_each_collapsed_child_ext(ws, child, w.prefix_ch, apply_one);
    }
 
    if (ws.showing) {
@@ -3619,7 +3833,7 @@ void collect_call_exact_items_at_node(
       SpanChannelSummary s = single_summary(ast, y, it.indent);
       if (spec.count_mult > 1) s.exact_count = spec.count_mult;
       if (spec.tie_mult > 1) s.min_yield_count = spec.tie_mult;
-      add_completed_outcome(ws, dst_outcomes, ch, end_pos, s);
+      add_completed_outcome(ws, dst_outcomes, ch, end_pos, false, s);
    }
 }
 
@@ -3868,7 +4082,7 @@ struct BaseCallTrieHooks : public TrieCursorHooks {
       WildcardKind wc = e.wc;
       int in_p = pos + 1;
       while (in_p < ws.user_len && ws.user[in_p] == ' ') in_p++;
-      const SpanEntry &inner = eval_span(ws, NT_CALL_EXPR, in_p);
+      const SpanEntry &inner = eval_span(ws, NT_CALL_SEQ, in_p);
       if (cns.total_count() == 0) return;
 
       for (const SpanOutcome &io : inner.outcomes) {
@@ -3903,17 +4117,24 @@ struct BaseCallTrieHooks : public TrieCursorHooks {
                }
             }
             else if (ep == ws.user_len && !ws.showing) {
-               std::string tlcp =
-                  compute_total_lcp(trie, e.child, used_silent, spec.menu_mask);
-               std::string ext = "]";
-               ext += (wc == WC_SUBCALL_T)
-                      ? common_prefix(" er's" + tlcp, tlcp)
-                      : tlcp;
+               // When Space is pressed right after a complete inner call,
+               // allow a space before ']' or ';' rather than forcing ']'.
+               bool wait_sp = ws.for_space && (ep == io.end_pos);
+               std::string ext;
+               if (!wait_sp) {
+                  std::string tlcp =
+                     compute_total_lcp(trie, e.child, used_silent, spec.menu_mask);
+                  ext = "]";
+                  ext += (wc == WC_SUBCALL_T)
+                         ? common_prefix(" er's" + tlcp, tlcp)
+                         : tlcp;
+               }
                bool rep_ind = false;
                uint32_t rep = rep_subcall_ast(
                   trie, cns, opts, wc, cs.primary_ast, rep_ind);
                uint32_t cnt = sat_mul_u32(
                   spec.count_mult, sat_mul_u32(cs.exact_count, cns.total_count()));
+               if (wait_sp && cnt < 2) cnt = 2;
                uint8_t y = add_yield(
                   spec.yield_add,
                   add_yield(cs.exact_min_yield, cns.min_yield() * spec.yield_scale));
@@ -3926,8 +4147,8 @@ struct BaseCallTrieHooks : public TrieCursorHooks {
                   mul_tie_cnt(spec.tie_mult,
                               mul_tie_cnt(cs.min_yield_count,
                                           cns.min_yield_count())),
-                  rep, rep_ind, ext, cns.space_ok,
-                  (wc != WC_SUBCALL_T) && cns.ends_at_leaf);
+                  rep, rep_ind, ext, wait_sp || cns.space_ok,
+                  !wait_sp && (wc != WC_SUBCALL_T) && cns.ends_at_leaf);
             }
          }
       }
@@ -3938,12 +4159,13 @@ struct BaseCallTrieHooks : public TrieCursorHooks {
          return;
       }
 
+      bool has_exact_here = inner.has_outcome_at(ws.user_len);
       for (ChannelKind cch : kAllChannels) {
          const ChartExtAgg &ie = inner.ext[cch];
          if (ie.proper_count == 0) continue;
          std::string ext = ie.proper_lcp;
          bool out_leaf = false;
-         if (ie.exact_count == 0 && ie.ends_at_leaf) {
+         if (!has_exact_here && ie.exact_count == 0 && ie.ends_at_leaf) {
             std::string tlcp =
                compute_total_lcp(trie, e.child, used_silent, spec.menu_mask);
             ext += "]";
@@ -3991,6 +4213,317 @@ struct BaseCallTrieHooks : public TrieCursorHooks {
    }
 };
 
+// "?" listing entry for a completed construct ("twice", groups, ...).
+void push_call_show(
+   SpanEntry &se,
+   RankKey rank,
+   uint32_t ast,
+   bool indent,
+   bool silent,
+   const std::string &ext = "")
+{
+   ShowChartItem sc;
+   sc.sort_key.push_back(rank.base());
+   sc.indent = indent;
+   sc.is_alias = silent;
+   sc.ends_at_call = true;
+   sc.from_call = true;
+   sc.ast_idx = ast;
+   sc.full_ext = ext;
+   se.shows.push(sc, silent);
+}
+
+// Incomplete items reachable from a trie node (used by repeat/connector/prefix tries).
+struct NodePartial {
+   const CompiledItem *item;   // representative item
+   uint32_t count;
+   uint8_t min_yield;
+   uint8_t y_count;
+   std::string ext;
+   bool space_ok;
+   bool ends_at_leaf;
+};
+
+bool describe_node_partial(
+   const PrefixTrie &trie,
+   uint32_t node_idx,
+   bool used_silent,
+   const std::string &prefix,
+   bool proper_only,
+   bool append_lcp,
+   uint32_t cnt_mul,
+   NodePartial &out)
+{
+   const TrieNode &u = trie.node(node_idx);
+   const NodeSummary &ns = used_silent ? u.all_sum(trie.pool()) : u.canon;
+   out.count = sat_mul_u32(cnt_mul, proper_only ? ns.proper_count : ns.total_count());
+   uint16_t idx = proper_only ? ns.best_partial_idx : ns.best_overall_idx;
+   if (out.count == 0 || idx == NO_ITEM_IDX) return false;
+   out.item = &trie.item(idx);
+   out.min_yield = proper_only ? ns.proper_min_yield : ns.min_yield();
+   out.y_count = proper_only ? ns.proper_min_yield_count : ns.min_yield_count();
+   out.ext = prefix;
+   if (append_lcp) {
+      out.ext += proper_only ? compute_proper_lcp(trie, node_idx, used_silent)
+                             : compute_total_lcp(trie, node_idx, used_silent);
+   }
+   out.space_ok = (!prefix.empty())
+                  ? (prefix[0] == ' ' || prefix[0] == '-')
+                  : ((!out.ext.empty() && out.ext[0] == ' ') ||
+                     (out.ext.empty() && ns.space_ok));
+   out.ends_at_leaf =
+      append_lcp &&
+      (proper_only ? (ns.exact_count == 0 && ns.ends_at_leaf) : ns.ends_at_leaf);
+   return true;
+}
+
+struct SimpleTrieHooks : public TrieCursorHooks {
+   ChartWorkspace &ws;
+
+   explicit SimpleTrieHooks(ChartWorkspace &w) : ws(w) {}
+
+   virtual bool allow_exact_at_end() const { return true; }
+   virtual bool collect_shows_on_partial() const { return true; }
+
+   virtual void on_exact_item(
+      const CompiledItem &,
+      int,
+      const call_conc_option_state &,
+      bool,
+      bool)
+   {}
+
+   virtual void on_partial_shows(
+      const ShowLists &,
+      const call_conc_option_state &)
+   {}
+
+   virtual void on_node_partial(
+      const NodePartial &,
+      const call_conc_option_state &,
+      bool) = 0;
+
+   void on_pos_at_end(
+      const PrefixTrie &trie,
+      uint32_t node_idx,
+      const call_conc_option_state &opts,
+      bool used_silent,
+      const RankVec &sub_ranks,
+      const std::string &prefix_ext) override
+   {
+      const PoolStorage &p = trie.pool();
+      const TrieNode &u = trie.node(node_idx);
+      uint32_t nex = u.num_exact_items;
+      bool exact_node = allow_exact_at_end() && prefix_ext.empty() && nex > 0;
+      if (exact_node) {
+         for (uint32_t i = 0; i < nex; i++) {
+            on_exact_item(
+               trie.item(u.exact_item_idx(p, i)), ws.user_len, opts,
+               used_silent, true);
+         }
+      }
+
+      if (ws.showing) {
+         if (collect_shows_on_partial()) {
+            ShowLists local_shows;
+            collect_showing_subtree(
+               ws, trie, node_idx, opts, used_silent, sub_ranks, prefix_ext,
+               false, false, local_shows);
+            on_partial_shows(local_shows, opts);
+         }
+         return;
+      }
+
+      NodePartial np;
+      if (describe_node_partial(
+             trie, node_idx, used_silent, prefix_ext, exact_node, true, 1,
+             np)) {
+         on_node_partial(np, opts, used_silent);
+      }
+   }
+
+   void on_exact_before_end(
+      const PrefixTrie &trie,
+      uint32_t node_idx,
+      int end_pos,
+      const call_conc_option_state &opts,
+      bool used_silent,
+      const RankVec &) override
+   {
+      const PoolStorage &p = trie.pool();
+      const TrieNode &u = trie.node(node_idx);
+      uint32_t nex = u.num_exact_items;
+      for (uint32_t i = 0; i < nex; i++) {
+         on_exact_item(
+            trie.item(u.exact_item_idx(p, i)), end_pos, opts, used_silent,
+            false);
+      }
+   }
+
+   void on_subtrie_partial(
+      const PrefixTrie &trie,
+      const TrieEdge &e,
+      const SubPartialNode &sp,
+      const call_conc_option_state &next_opts,
+      const RankVec &next_ranks) override
+   {
+      if (ws.showing) {
+         if (collect_shows_on_partial()) {
+            ShowLists local_shows;
+            collect_showing_subtree(
+               ws, trie, e.child, next_opts, sp.used_silent, next_ranks,
+               sp.partial_ext, false, false, local_shows);
+            on_partial_shows(local_shows, next_opts);
+         }
+         return;
+      }
+
+      NodePartial np;
+      if (describe_node_partial(
+             trie, e.child, sp.used_silent, sp.partial_ext, false,
+             sp.ends_at_leaf, sp.proper_count, np)) {
+         np.space_ok = sp.space_ok;
+         on_node_partial(np, next_opts, sp.used_silent);
+      }
+   }
+};
+
+struct PostfixRepeatHooks : public SimpleTrieHooks {
+   int start_pos;
+   const SpanOutcome &base_outcome;
+   SpanEntry &se;
+   std::vector<SpanOutcome> &extra_outcomes;
+
+   PostfixRepeatHooks(
+      ChartWorkspace &w,
+      int sp,
+      const SpanOutcome &o,
+      SpanEntry &out,
+      std::vector<SpanOutcome> &extra) :
+      SimpleTrieHooks(w),
+      start_pos(sp),
+      base_outcome(o),
+      se(out),
+      extra_outcomes(extra)
+   {}
+
+   void on_exact_item(
+      const CompiledItem &it,
+      int end_pos,
+      const call_conc_option_state &opts,
+      bool used_silent,
+      bool at_end) override
+   {
+      bool record_ext = at_end && !ws.showing;
+      for (ChannelKind cch : kAllChannels) {
+         const SpanChannelSummary &cs = base_outcome.ch[cch];
+         if (!cs.has_best()) continue;
+         ChannelKind out_ch = combine_new_syntax_channel(
+            (used_silent || it.is_alias) ? CH_SILENT : CH_CANON, cch);
+         uint8_t y = add_yield(cs.exact_min_yield, it.init_yield);
+         SpanChannelSummary ns = wrap_summary(
+            ws, it.concept_ptr, opts, it.rank_key, cs, y, cs.indent);
+         add_completed_outcome(ws, extra_outcomes, out_ch, end_pos, false, ns);
+         if (record_ext) {
+            ext_record_exact_summary(ws, se.ext[out_ch], ns);
+         }
+      }
+   }
+
+   void on_partial_shows(
+      const ShowLists &local_shows,
+      const call_conc_option_state &) override
+   {
+      local_shows.for_each([&](const ShowChartItem &src, bool) {
+         for (ChannelKind cch : kAllChannels) {
+            const SpanChannelSummary &cs = base_outcome.ch[cch];
+            if (!cs.has_best()) continue;
+            ShowChartItem sc = src;
+            sc.ast_idx = clone_ast_subtree_with_leaf_sec(
+               ws, src.ast_idx, cs.primary_ast, NO_AST, false);
+            sc.indent = cs.indent;
+            sc.ends_at_call = true;
+            sc.from_call = true;
+            sc.is_alias = true;
+            se.shows.push(sc, true);
+         }
+      });
+   }
+
+   void on_node_partial(
+      const NodePartial &np,
+      const call_conc_option_state &opts,
+      bool used_silent) override
+   {
+      for (ChannelKind cch : kAllChannels) {
+         const SpanChannelSummary &cs = base_outcome.ch[cch];
+         if (!cs.has_best()) continue;
+         ChannelKind out_ch = combine_new_syntax_channel(
+            used_silent ? CH_SILENT : CH_CANON, cch);
+         uint32_t wrapped = ws.make_wrap(
+            np.item->concept_ptr, opts, cs.primary_ast, NO_AST, cs.indent,
+            np.item->rank_key);
+         uint8_t y = add_yield(cs.exact_min_yield, np.min_yield);
+         ext_record_proper(
+            ws, se.ext[out_ch], np.count, y, np.y_count,
+            wrapped, cs.indent, np.ext, np.space_ok, np.ends_at_leaf);
+      }
+   }
+};
+
+void apply_postfix_repeat(ChartWorkspace &ws, int start, SpanEntry &se)
+{
+   const PrefixTrie &trie = ws.bank->postfix_repeat_trie;
+   if (!trie.pools || se.outcomes.empty()) return;
+
+   const NodeSummary &rns = trie.node(0).canon;
+   if (rns.proper_count == 0 || rns.best_overall_idx == NO_ITEM_IDX) return;
+   const CompiledItem &rep_it = trie.item(rns.best_overall_idx);
+
+   call_conc_option_state empty_opts = empty_call_opts();
+   std::vector<SpanOutcome> extra_outcomes;
+
+   for (const SpanOutcome &o : se.outcomes) {
+      int p = o.end_pos;
+      if (p <= start) continue;
+
+      int next_p = p;
+      bool used_comma = false;
+      bool ended_comma = false;
+      if (p < ws.user_len &&
+          (!match_word_sep_at(ws.user, p, ws.user_len, next_p, used_comma,
+                              ended_comma) ||
+           ended_comma)) {
+         continue;
+      }
+
+      if (next_p == ws.user_len) {
+         // Input ends right after the call (or its separator): allow a
+         // trailing space / postfix repeat without listing them on '?'.
+         if (ws.showing) continue;
+         std::string rem = (p == ws.user_len) ? std::string(" ") : std::string();
+         for (ChannelKind cch : kAllChannels) {
+            const SpanChannelSummary &cs = o.ch[cch];
+            if (!cs.has_best()) continue;
+            uint32_t wrapped = ws.make_wrap(
+               rep_it.concept_ptr, empty_opts, cs.primary_ast, NO_AST, cs.indent,
+               rep_it.rank_key);
+            uint8_t y = add_yield(cs.exact_min_yield, rns.min_yield());
+            ext_record_proper(
+               ws, se.ext[CH_SILENT], rns.proper_count, y,
+               rns.min_yield_count(), wrapped, cs.indent, rem,
+               p == ws.user_len, false);
+         }
+         continue;
+      }
+
+      PostfixRepeatHooks hooks(ws, start, o, se, extra_outcomes);
+      walk_trie(ws, trie, next_p, empty_opts, hooks, used_comma);
+   }
+
+   merge_outcomes_into(ws, se.outcomes, extra_outcomes, false);
+}
+
 uint32_t active_call_menu_mask(const ChartWorkspace &ws, bool use_cur, bool &empty_menu)
 {
    empty_menu = false;
@@ -4016,11 +4549,147 @@ void eval_simple_call_impl(ChartWorkspace &ws, int start, bool use_cur, SpanEntr
    spec.menu_mask = menu_mask;
    BaseCallTrieHooks hooks(ws, spec, se);
    walk_trie(ws, ws.bank->call_trie, start, empty_call_opts(), hooks);
+
+   apply_postfix_repeat(ws, start, se);
+}
+
+void eval_delimited_group(
+   ChartWorkspace &ws,
+   int start,
+   bool allow_single_bracket,
+   bool apply_post_ops,
+   SpanEntry &se)
+{
+   if (start >= ws.user_len) return;
+   char open_ch = ws.user[start];
+   if (open_ch != '(' && open_ch != '[') return;
+   char close_ch = (open_ch == '(') ? ')' : ']';
+   bool is_full_group = (open_ch == '(') || allow_single_bracket;
+
+   int inner_start = start + 1;
+   while (inner_start < ws.user_len && ws.user[inner_start] == ' ') inner_start++;
+
+   const SpanEntry &inner = eval_span(ws, NT_CALL_SEQ, inner_start);
+   std::vector<SpanOutcome> group_outcomes;
+
+   if (ws.showing) {
+      inner.shows.for_each([&](ShowChartItem sc, bool) {
+         if (!is_full_group && !sc.is_bare_seq) return;
+         sc.full_ext += close_ch;
+         sc.is_bare_seq = false;
+         sc.from_call = true;
+         sc.is_alias = true;
+         se.shows.push(sc, true);
+      });
+   }
+   else {
+      bool has_ex = inner.has_outcome_at(ws.user_len);
+      for (ChannelKind cch : kAllChannels) {
+         const ChartExtAgg &ie = inner.ext[cch];
+         if (ie.total_count == 0) continue;
+         ChannelKind tgt_ch =
+            (open_ch == '(')
+            ? cch
+            : combine_new_syntax_channel(cch, CH_CANON);
+         if (is_full_group && ie.space_ok) se.ext[tgt_ch].space_ok = true;
+         if (ie.proper_count == 0) continue;
+         bool out_leaf =
+            is_full_group && !has_ex && ie.exact_count == 0 && ie.ends_at_leaf;
+         std::string ext = ie.proper_lcp;
+         if (out_leaf) ext += close_ch;
+         uint32_t rep = ie.rep_ast();
+         ext_record_proper(
+            ws, se.ext[tgt_ch], ie.proper_count, ie.best_partial_yield,
+            ie.best_partial_yield_count, rep, ie.rep_indent(), ext,
+            (is_full_group && inner_start == ws.user_len && ext.empty()) ||
+               ie.space_ok,
+            out_leaf);
+      }
+   }
+
+   for (const SpanOutcome &io : inner.outcomes) {
+      int q = io.end_pos;
+      while (q < ws.user_len && ws.user[q] == ' ') q++;
+
+      if (q == ws.user_len) {
+         if ((is_full_group || io.is_sequential) && !ws.showing) {
+            bool wait_sp = ws.for_space && (q == io.end_pos);
+            for (ChannelKind cch : kAllChannels) {
+               const SpanChannelSummary &cs = io.ch[cch];
+               if (!cs.has_best()) continue;
+               ChannelKind tgt_ch =
+                  (open_ch == '(')
+                  ? cch
+                  : combine_new_syntax_channel(cch, CH_CANON);
+               ext_record_proper(
+                  ws, se.ext[tgt_ch], wait_sp ? 2 : 1, cs.exact_min_yield, 1,
+                  cs.primary_ast, cs.indent,
+                  wait_sp ? std::string() : std::string(1, close_ch), true,
+                  !wait_sp);
+            }
+         }
+         continue;
+      }
+
+      if (ws.user[q] != close_ch) continue;
+      int after = q + 1;
+
+      if (!is_full_group && !io.is_sequential) {
+         bool has_post_op = false;
+         int probe = after;
+         while (probe < ws.user_len && ws.user[probe] == ' ') probe++;
+         if (probe < ws.user_len &&
+             (ws.user[probe] == ';' ||
+              ws.user[probe] == ',' ||
+              (probe > after &&
+               (ascii_lower(ws.user[probe]) == 't' ||
+                (ws.user[probe] >= '0' && ws.user[probe] <= '9') ||
+                ws.user[probe] == '<')))) {
+            has_post_op = true;
+         }
+         if (!has_post_op) continue;
+      }
+
+      bool out_seq = apply_post_ops && io.is_sequential;
+      for (ChannelKind cch : kAllChannels) {
+         const SpanChannelSummary &cs = io.ch[cch];
+         if (!cs.has_best()) continue;
+         ChannelKind out_ch = combine_new_syntax_channel(cch, CH_CANON);
+         add_completed_outcome(
+            ws, apply_post_ops ? group_outcomes : se.outcomes,
+            out_ch, after, out_seq, cs);
+         if (after == ws.user_len) {
+            if (ws.showing) {
+               if (is_full_group || io.is_sequential) {
+                  push_call_show(
+                     se, ws.ast_nodes[cs.primary_ast].rank_key, cs.primary_ast,
+                     cs.indent, true);
+               }
+            }
+            else {
+               ext_record_exact_summary(ws, se.ext[out_ch], cs);
+            }
+         }
+      }
+   }
+
+   if (apply_post_ops && !group_outcomes.empty()) {
+      SpanEntry tmp;
+      tmp.outcomes.swap(group_outcomes);
+      apply_postfix_repeat(ws, start, tmp);
+      merge_span_entry_into(ws, se, tmp, false);
+   }
+}
+
+void eval_paren_group(ChartWorkspace &ws, int start, SpanEntry &se)
+{
+   eval_delimited_group(ws, start, false, true, se);
 }
 
 enum ConceptParseMode : uint8_t {
    CM_CALL_EXPR = 0,
-   CM_STANDALONE
+   CM_STANDALONE,
+   CM_WORK_ALL_TAIL
 };
 
 struct ConceptExprHooks : public TrieCursorHooks {
@@ -4045,6 +4714,7 @@ struct ConceptExprHooks : public TrieCursorHooks {
       const RankVec &sub_ranks,
       const std::string &prefix_ext) override
    {
+      if (mode == CM_WORK_ALL_TAIL) return;
       bool standalone_mode = (mode == CM_STANDALONE);
       const PoolStorage &p = trie.pool();
       const TrieNode &u = trie.node(node_idx);
@@ -4104,7 +4774,8 @@ struct ConceptExprHooks : public TrieCursorHooks {
                   (used_silent || it.is_alias) ? CH_SILENT : CH_CANON;
                SpanChannelSummary s = single_summary(
                   ast, it.init_yield, it.indent);
-               add_completed_outcome(ws, se.outcomes, ch, ws.user_len, s);
+               add_completed_outcome(
+                  ws, se.outcomes, ch, ws.user_len, false, s);
             }
          }
          CallEmitSpec cspec;
@@ -4157,6 +4828,43 @@ struct ConceptExprHooks : public TrieCursorHooks {
       return true;
    }
 
+   void handle_work_all_tail(
+      const ConceptWrap &w,
+      int next_p,
+      bool used_comma)
+   {
+      int all_end = -1;
+      std::string all_rem;
+      if (match_literal_ci(
+             ws.user, next_p, ws.user_len, "all", all_end, all_rem)) {
+         if (!all_rem.empty() || all_end == ws.user_len) {
+            if (!ws.showing && used_comma) {
+               uint32_t rep = ws.make_wrap(
+                  w.concept_ptr, w.opts, NO_AST, NO_AST, w.indent, w.rank);
+               ext_record_proper(
+                  ws, se.ext[CH_SILENT], 1, add_yield(w.base_yield, 1), 1, rep,
+                  w.indent, all_rem + " ", all_rem.empty(), false);
+            }
+         }
+         else {
+            int after_all = -1;
+            bool c2 = false, ec2 = false;
+            if (match_word_sep_at(
+                   ws.user, all_end, ws.user_len, after_all, c2, ec2) &&
+                !ec2) {
+               const SpanEntry &ch = eval_span(ws, NT_CALL_EXPR, after_all);
+               wrap_outcomes_with_concept(ws, w, ch.outcomes, se.outcomes);
+               wrap_exts_with_concept(ws, w, ch, se);
+            }
+         }
+      }
+      if (next_p < ws.user_len) {
+         const SpanEntry &wt = eval_span(ws, NT_WORK_ALL_TAIL, next_p);
+         wrap_outcomes_with_concept(ws, w, wt.outcomes, se.outcomes);
+         wrap_exts_with_concept(ws, w, wt, se);
+      }
+   }
+
    void on_exact_before_end(
       const PrefixTrie &trie,
       uint32_t node_idx,
@@ -4182,6 +4890,12 @@ struct ConceptExprHooks : public TrieCursorHooks {
          const concept_descriptor *cptr = it.concept_ptr;
          uint8_t wy = 1 + it.init_yield;
 
+         if (mode == CM_WORK_ALL_TAIL) {
+            ConceptWrap w{cptr, opts, it.rank_key, wy, it.indent, CH_SILENT};
+            handle_work_all_tail(w, next_p, used_comma);
+            continue;
+         }
+
          ChannelKind pch =
             (used_silent || used_comma || it.is_alias) ? CH_SILENT : CH_CANON;
 
@@ -4195,9 +4909,22 @@ struct ConceptExprHooks : public TrieCursorHooks {
          ChartNT child_nt =
             (mode == CM_STANDALONE) ? NT_TOP_CONCEPT_SEQ : NT_CALL_EXPR;
          const SpanEntry &child = eval_span(ws, child_nt, next_p);
+         bool is_work =
+            (mode == CM_CALL_EXPR) &&
+            cptr->kind == concept_so_and_so_only &&
+            cptr->arg1 == selective_key_work_concept;
          ConceptWrap w{cptr, opts, it.rank_key, wy, it.indent, pch};
-         wrap_outcomes_with_concept(ws, w, child.outcomes, se.outcomes, &se);
+         wrap_outcomes_with_concept(
+            ws, w, child.outcomes, se.outcomes, is_work ? 1 : 0, &se);
          wrap_exts_with_concept(ws, w, child, se, "", &sub_ranks);
+
+         if (is_work) {
+            const SpanEntry &wt = eval_span(ws, NT_WORK_ALL_TAIL, next_p);
+            ConceptWrap sw = w;
+            sw.prefix_ch = CH_SILENT;
+            wrap_outcomes_with_concept(ws, sw, wt.outcomes, se.outcomes, 0, &se);
+            wrap_exts_with_concept(ws, sw, wt, se, "", &sub_ranks);
+         }
       }
    }
 
@@ -4208,6 +4935,7 @@ struct ConceptExprHooks : public TrieCursorHooks {
       const call_conc_option_state &next_opts,
       const RankVec &next_ranks) override
    {
+      if (mode == CM_WORK_ALL_TAIL) return;
       if (ws.showing) {
          collect_showing_subtree(
             ws, trie, e.child, next_opts, sp.used_silent, next_ranks,
@@ -4236,7 +4964,9 @@ void walk_concepts(
 void eval_call_expr(ChartWorkspace &ws, int start)
 {
    SpanEntry &se = ws.slot(NT_CALL_EXPR, start);
-   eval_simple_call_impl(ws, start, start == 0 && ws.call_menu >= 0, se);
+
+   const SpanEntry &core = eval_span(ws, NT_CORE_CALL, start);
+   merge_span_entry_into(ws, se, core, true);
 
    if (start >= ws.user_len && ws.showing) {
       MenuTrieHooks mhooks(ws, false, true);
@@ -4246,6 +4976,118 @@ void eval_call_expr(ChartWorkspace &ws, int start)
    }
 
    walk_concepts(ws, active_pd_concept_trie(ws), start, CM_CALL_EXPR, se);
+}
+
+void eval_call_seq(ChartWorkspace &ws, int start)
+{
+   SpanEntry &se = ws.slot(NT_CALL_SEQ, start);
+
+   const SpanEntry &expr = eval_span(ws, NT_CALL_EXPR, start);
+   merge_span_entry_into(ws, se, expr, false);
+
+   if (!ws.bank->conc_sequential || start >= ws.user_len) return;
+   const concept_descriptor *c_seq = ws.bank->conc_sequential;
+   call_conc_option_state empty_opts = empty_call_opts();
+   RankKey seq_rank(1, 0, 2);
+
+   for (const SpanOutcome &lo : expr.outcomes) {
+      int p = lo.end_pos;
+      if (p <= start) continue;
+
+      int q = p;
+      while (q < ws.user_len && ws.user[q] == ' ') q++;
+
+      if (q == ws.user_len) {
+         if (ws.showing) continue;
+         for (int k = 0; k < CH_COUNT; k++) {
+            const SpanChannelSummary &lc = lo.ch[k];
+            if (!lc.has_best()) continue;
+            uint32_t wrapped = ws.make_wrap(
+               c_seq, empty_opts, lc.primary_ast, NO_AST,
+               lc.indent, seq_rank);
+            ext_record_proper(
+               ws, se.ext[CH_SILENT], 1, add_yield(lc.exact_min_yield, 1), 1,
+               wrapped, lc.indent,
+               (q == p) ? std::string(" ; ") : std::string("; "),
+               (q == p), false);
+         }
+         continue;
+      }
+
+      if (ws.user[q] != ';') continue;
+      q++;
+      bool trailing_space_after_semi = (q < ws.user_len && ws.user[q] == ' ');
+      while (q < ws.user_len && ws.user[q] == ' ') q++;
+
+      const SpanEntry &right = eval_span(ws, NT_CALL_SEQ, q);
+      for (const SpanOutcome &ro : right.outcomes) {
+         for (ChannelKind lch : kAllChannels) {
+            const SpanChannelSummary &lc = lo.ch[lch];
+            if (!lc.has_best()) continue;
+            for (ChannelKind rch : kAllChannels) {
+               const SpanChannelSummary &rc = ro.ch[rch];
+               if (!rc.has_best()) continue;
+               ChannelKind out_ch = combine_new_syntax_channel(lch, rch);
+               SpanChannelSummary ns = pair_summary(
+                  ws, c_seq, empty_opts, seq_rank, lc, rc, 1);
+               add_completed_outcome(ws, se.outcomes, out_ch, ro.end_pos, true, ns);
+               if (ro.end_pos == ws.user_len && !ws.showing) {
+                  ext_record_exact_summary(ws, se.ext[out_ch], ns);
+               }
+            }
+         }
+      }
+
+      std::string lead = (q == ws.user_len && !trailing_space_after_semi)
+                         ? std::string(" ")
+                         : std::string();
+      if (!ws.showing) {
+         bool sp = !lead.empty();
+         for (ChannelKind lch : kAllChannels) {
+            const SpanChannelSummary &lc = lo.ch[lch];
+            if (!lc.has_best()) continue;
+            ChannelKind base_out_ch = combine_new_syntax_channel(lch, CH_CANON);
+            for_each_collapsed_child_ext(
+               ws, right, base_out_ch,
+               [&](const ChartExtAgg &re, ChannelKind out_ch) {
+                  ChartExtAgg &tgt = se.ext[out_ch];
+                  if (re.space_ok) tgt.space_ok = true;
+                  if (re.proper_count == 0) return;
+                  uint32_t r_rep = re.rep_ast();
+                  uint32_t rep = NO_AST;
+                  if (r_rep != NO_AST) {
+                     rep = ws.make_wrap(
+                        c_seq, empty_opts, lc.primary_ast, r_rep, lc.indent,
+                        seq_rank);
+                  }
+                  ext_record_proper(
+                     ws, tgt, sat_mul_u32(lc.exact_count, re.proper_count),
+                     add_yield(
+                        1, add_yield(lc.exact_min_yield, re.best_partial_yield)),
+                     mul_tie_cnt(lc.min_yield_count, re.best_partial_yield_count),
+                     rep, lc.indent, lead + re.proper_lcp, sp || re.space_ok,
+                     re.exact_count == 0 && re.ends_at_leaf);
+               });
+         }
+      }
+      else {
+         for (ChannelKind lch : kAllChannels) {
+            const SpanChannelSummary &lc = lo.ch[lch];
+            if (!lc.has_best()) continue;
+            right.shows.for_each([&](ShowChartItem sc, bool r_sil) {
+               bool to_sil = r_sil || (lch != CH_CANON);
+               sc.ast_idx = ws.make_wrap(
+                  c_seq, empty_opts, lc.primary_ast, sc.ast_idx,
+                  lc.indent || sc.indent, seq_rank);
+               sc.is_bare_seq = true;
+               sc.from_call = true;
+               sc.full_ext = lead + sc.full_ext;
+               if (to_sil) sc.is_alias = true;
+               se.shows.push(sc, to_sil);
+            });
+         }
+      }
+   }
 }
 
 const SpanEntry &eval_span(ChartWorkspace &ws, ChartNT nt, int start)
@@ -4258,11 +5100,23 @@ const SpanEntry &eval_span(ChartWorkspace &ws, ChartNT nt, int start)
    se.in_progress = true;
 
    switch (nt) {
+   case NT_CALL_SEQ:
+      eval_call_seq(ws, start);
+      break;
    case NT_CALL_EXPR:
       eval_call_expr(ws, start);
       break;
+   case NT_CORE_CALL:
+      eval_simple_call_impl(ws, start, start == 0 && ws.call_menu >= 0, se);
+      eval_paren_group(ws, start, se);
+      break;
    case NT_TOP_CONCEPT_SEQ:
       walk_concepts(ws, active_concept_trie(ws), start, CM_STANDALONE, se);
+      break;
+   case NT_WORK_ALL_TAIL:
+      if (start < ws.user_len) {
+         walk_concepts(ws, active_pd_concept_trie(ws), start, CM_WORK_ALL_TAIL, se);
+      }
       break;
    default:
       break;
@@ -4332,7 +5186,7 @@ void run_query_for_menu(
    ChartParseCollectors &col)
 {
    if (which_commands >= 0) {
-      const SpanEntry &seq = eval_span(ws, NT_CALL_EXPR, 0);
+      const SpanEntry &seq = eval_span(ws, NT_CALL_SEQ, 0);
       for (int k = 0; k < CH_COUNT; k++) {
          ext_merge_from(ws, col.ext[k], seq.ext[k]);
       }
@@ -4517,18 +5371,20 @@ void emit_showing_candidates(
    stream_slice(stream_slice, cands);
 }
 
-// Arbitrate CH_CANON and CH_SILENT into the active match result:
-// canonical matches always win for Tab/Space completion; silent aliases take
-// over when canonical has no match, when Enter beats canonical on yield, or
-// to allow a trailing space after an exact canonical match.
+// Arbitrate CH_CANON, CH_UNBRACK, and CH_SILENT into the active match result:
+// canonical matches always win for Tab/Space completion; new syntax and silent
+// aliases take over when canonical has no match, when Enter beats canonical on
+// yield, or to allow a trailing space after an exact canonical match.
 ChartExtAgg select_active_channel(
    const ChartWorkspace &ws,
    const ChartParseCollectors &col,
    bool can_cache_completed,
    int user_bracket_depth)
 {
+   ChartExtAgg active = arbitrate_canon_unbrack(
+      ws, col.ext[CH_CANON], col.ext[CH_UNBRACK],
+      can_cache_completed, user_bracket_depth);
    const ChartExtAgg &col_silent = col.ext[CH_SILENT];
-   ChartExtAgg active = col.ext[CH_CANON];
 
    if (active.total_count == 0 ||
        (!can_cache_completed &&
@@ -4789,6 +5645,9 @@ void NewParser::initialize(const NewParserVocab &vocab)
          if (c->level <= vocab.target_level) {
             lvl_cl.push_back(i);
          }
+         if (c->kind == concept_sequential && !bank.conc_sequential) {
+            bank.conc_sequential = c;
+         }
       }
    }
    bank.all_concept_count = all_cl.size();
@@ -4806,6 +5665,7 @@ void NewParser::initialize(const NewParserVocab &vocab)
    build_concept_trie_from_list(
       sc, pools, vocab, bank.level_pd_concept_trie, lvl_cl, true);
    build_call_trie(sc, pools, vocab, bank);
+   build_postfix_repeat_trie(sc, pools, vocab, bank, all_cl);
    if (all_cl.size() == lvl_cl.size()) {
       bank.all_concept_trie = bank.level_concept_trie;
       bank.all_pd_concept_trie = bank.level_pd_concept_trie;
@@ -4869,7 +5729,7 @@ int NewParser::match(
    ChartWorkspace &ws = m_impl->ws;
    ws.begin(
       m_impl->pools.fatal_fn, &m_impl->bank, user, user_len, query.which_commands,
-      query.showing, query.can_cache_completed,
+      query.showing, query.can_cache_completed, query.for_space,
       query.allowing_all_concepts, eff_max_dir);
 
    ChartParseCollectors col;

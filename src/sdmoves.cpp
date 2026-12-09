@@ -5416,7 +5416,7 @@ void fraction_info::get_fraction_info(
 }
 
 
-fracfrac fraction_info::get_fracs_for_this_part()
+fracfrac fraction_info::get_fracs_for_this_part() const
 {
    if (m_reverse_order) {
       if (m_do_half_of_last_part != 0 && m_client_index == m_start_point)

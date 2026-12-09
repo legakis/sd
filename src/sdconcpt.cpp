@@ -5084,10 +5084,10 @@ static bool prepare_for_call_under_repetition(
 
    // Move this stuff out, after the increment.
 
-   if (yyy->m_do_half_of_last_part != 0 &&
-       yyy->m_fetch_index+1 == yyy->m_highlimit) {
+   fracfrac part_frac = yyy->get_fracs_for_this_part();
+   if (part_frac != FRAC_FRAC_NULL_VALUE) {
       result->cmd.cmd_fraction.flags = 0;
-      result->cmd.cmd_fraction.fraction = yyy->m_do_half_of_last_part;
+      result->cmd.cmd_fraction.fraction = part_frac;
    }
    else if (result->cmd.restrained_fraction.fraction) {
       result->cmd.promote_restrained_fraction();

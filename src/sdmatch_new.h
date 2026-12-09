@@ -77,6 +77,14 @@ enum NewParserMenuKind {
 //      at C4X may have included that call in a formation sub-menu where only
 //      that higher-level clause works.
 
+//   2. Multi-call sequences (`a ; b ; c`): `Sd`'s `concept_sequential` is binary
+//      (`fraction_info(2)`), so 3+ calls nest right-associatively as
+//      `seq(a, seq(b, c))`. Whole-call concepts (`stable`, `as couples`, etc.)
+//      work for any length, but fractional/part-based concepts (`1/3`,
+//      `initially`, `finally`) see 2 parts rather than N. True N-part sequences
+//      require extending `Sd`'s engine (`modifier_block`, `parse_block`,
+//      `do_concept_sequential`, and `sdutil.cpp`).
+
 struct NewParserVocab {
    dance_level target_level;
    bool no_c3x;
@@ -115,6 +123,7 @@ struct NewParserQuery {
    bool only_extension;
    // True for Tab/Space completion; false when evaluating Enter/disambiguation.
    bool can_cache_completed;
+   bool for_space;
    bool allowing_all_concepts;
    int max_direction_kind;
 
@@ -124,6 +133,7 @@ struct NewParserQuery {
       showing(false),
       only_extension(true),
       can_cache_completed(false),
+      for_space(false),
       allowing_all_concepts(false),
       max_direction_kind(0)
    {}

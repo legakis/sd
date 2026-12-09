@@ -2594,7 +2594,8 @@ int matcher_class::match_user_input_verify(
    bool show,
    bool show_verify,
    bool only_want_extension,
-   bool can_cache_completed)
+   bool can_cache_completed,
+   bool for_space)
 {
    if (show) {
       return match_user_input_legacy(
@@ -2616,7 +2617,7 @@ int matcher_class::match_user_input_verify(
 
    int new_matches = match_user_input_new(
       which_commands, false, false,
-      only_want_extension, can_cache_completed);
+      only_want_extension, can_cache_completed, for_space);
 
    if (!can_cache_completed && leg_accepts && !leg_snapshot.empty()) {
       bool echo_mismatch =
@@ -2636,7 +2637,11 @@ int matcher_class::match_user_input_verify(
       }
    }
    else if (can_cache_completed && leg_matches > 0) {
+      bool bracket_space_ext =
+         for_space && leg_echo[0] == ']' && m_echo_stuff[0] == '\0' &&
+         new_matches > 1 && m_space_ok;
       bool echo_bad =
+         !bracket_space_ext &&
          (leg_echo[0] != '\0' && ::strcmp(leg_echo, m_echo_stuff) != 0);
       bool space_bad =
          (leg_matches > 1 && leg_space_ok && !(new_matches > 1 && m_space_ok));
@@ -2661,17 +2666,18 @@ int matcher_class::match_user_input(
    bool show,
    bool show_verify,
    bool only_want_extension,
-   bool can_cache_completed)
+   bool can_cache_completed,
+   bool for_space)
 {
    switch (m_parser_mode) {
    case e_parser_new:
       return match_user_input_new(
          which_commands, show, show_verify,
-         only_want_extension, can_cache_completed);
+         only_want_extension, can_cache_completed, for_space);
    case e_parser_verify_both:
       return match_user_input_verify(
          which_commands, show, show_verify,
-         only_want_extension, can_cache_completed);
+         only_want_extension, can_cache_completed, for_space);
    case e_parser_legacy:
    default:
       return match_user_input_legacy(
@@ -2774,7 +2780,8 @@ int matcher_class::match_user_input_new(
    bool show,
    bool show_verify,
    bool only_want_extension,
-   bool can_cache_completed)
+   bool can_cache_completed,
+   bool for_space)
 {
    ensure_new_matcher_initialized();
 
@@ -2793,6 +2800,7 @@ int matcher_class::match_user_input_new(
    query.showing = show;
    query.only_extension = only_want_extension;
    query.can_cache_completed = can_cache_completed;
+   query.for_space = for_space;
    query.allowing_all_concepts = allowing_all_concepts;
    query.max_direction_kind = last_direction_kind;
 
