@@ -2415,6 +2415,7 @@ extern SDLIB_API const concept_descriptor concept_marker_concept_comment;
 extern SDLIB_API const concept_descriptor concept_marker_concept_supercall;
 extern SDLIB_API const concept_descriptor concept_special_piecewise;
 extern SDLIB_API const concept_descriptor concept_special_z;
+extern SDLIB_API const concept_descriptor concept_sequential_cont;
 
 extern SDLIB_API int useful_concept_indices[UC_extent];             /* in SDINIT */
 
@@ -5601,6 +5602,32 @@ enum collision_severity {
    collision_severity_ok
 };
 
+template <typename ParseBlockPtr, typename Fn>
+inline void for_each_sequential_part(ParseBlockPtr pp, Fn fn)
+{
+   while (pp && pp->concept_ptr &&
+          pp->concept_ptr->kind == concept_sequential) {
+      if (pp->next) fn(pp->next);
+      ParseBlockPtr sub = pp->subsidiary_root;
+      if (sub && sub->concept_ptr &&
+          sub->concept_ptr->kind == concept_sequential &&
+          sub->concept_ptr->arg1 != 0) {
+         pp = sub;
+      }
+      else {
+         if (sub) fn(sub);
+         break;
+      }
+   }
+}
+
+inline int count_sequential_parts(const parse_block *pp)
+{
+   int count = 0;
+   for_each_sequential_part(pp, [&](const parse_block *) { count++; });
+   return count;
+}
+
 class fraction_info {
  public:
    // Normal simple constructor.
@@ -5647,16 +5674,26 @@ class fraction_info {
                    (concept_table[pp->concept_ptr->kind].concept_prop & (CONCPROP__USES_PARTS|CONCPROP__SECOND_CALL)) == 0)
                pp = pp->next;
 
+            int raw_parts = 0;
+            uint32_t vis_info = 0;
             if (pp->concept_ptr->kind <= marker_end_of_list &&
                 pp->call && pp->call->the_defn.schema == schema_sequential) {
-               m_fetch_total = pp->call->the_defn.stuff.seq.howmanyparts-offset;
+               raw_parts = pp->call->the_defn.stuff.seq.howmanyparts;
+               vis_info =
+                  (pp->call->the_defn.callflags1 & CFLAG1_VISIBLE_FRACTION_MASK) /
+                  CFLAG1_VISIBLE_FRACTION_BIT;
+            }
+            else if (pp->concept_ptr->kind == concept_sequential) {
+               raw_parts = count_sequential_parts(pp);
+               vis_info = CFLAG1_VISIBLE_FRACTION_MASK / CFLAG1_VISIBLE_FRACTION_BIT;
+            }
+
+            if (raw_parts > 0) {
+               m_fetch_total = raw_parts - offset;
                m_highlimit = m_fetch_total;
                m_client_total = m_fetch_total;
                m_end_point = m_fetch_total - 1;
-               get_fraction_info(corefracs,
-                                 (pp->call->the_defn.callflags1 & CFLAG1_VISIBLE_FRACTION_MASK) /
-                                 CFLAG1_VISIBLE_FRACTION_BIT,
-                                 weirdness_off);
+               get_fraction_info(corefracs, vis_info, weirdness_off);
 
                if (m_fetch_total <= 1)
                   m_instant_stop = -99;

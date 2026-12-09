@@ -5467,10 +5467,17 @@ int try_to_get_parts_from_parse_pointer(setup const *ss, parse_block const *pp) 
         (CMD_MISC2_RESTRAINED_SUPER | CMD_MISC2__ANY_WORK | CMD_MISC2__ANY_SNAG |
          CMD_MISC2__ANY_WORK_INVERT | CMD_MISC2__INVERT_CENTRAL | CMD_MISC2__INVERT_SNAG |
          CMD_MISC2__INVERT_MYSTIC | CMD_MISC2__CTR_END_MASK)) ||
-       (!pp || pp->concept_ptr->kind != marker_end_of_list) ||
-       (pp->call->the_defn.schema != schema_sequential) ||
+       !pp || !pp->concept_ptr ||
        (ss->cmd.cmd_final_flags.herit & (INHERITFLAG_HALF | INHERITFLAG_REWIND |
                                          INHERITFLAG_LASTHALF | INHERITFLAG_QUARTER)) != 0ULL)
+      return -1;
+   if (pp->concept_ptr->kind == concept_sequential) {
+      int n = count_sequential_parts(pp);
+      return (n >= 2) ? n : -1;
+   }
+   if (pp->concept_ptr->kind != marker_end_of_list ||
+       !pp->call ||
+       pp->call->the_defn.schema != schema_sequential)
       return -1;
    return pp->call->the_defn.stuff.seq.howmanyparts;
 }

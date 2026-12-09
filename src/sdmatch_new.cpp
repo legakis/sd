@@ -543,6 +543,7 @@ struct MatcherTrieBank {
    TwoCallBank all_two_call;
 
    const concept_descriptor *conc_sequential;
+   const concept_descriptor *conc_sequential_cont;
    const concept_descriptor *wrapper_descs[WRAP_COUNT];
    const selector_item *selector_list;
 
@@ -593,6 +594,7 @@ struct MatcherTrieBank {
       level_two_call.clear();
       all_two_call.clear();
       conc_sequential = nullptr;
+      conc_sequential_cont = nullptr;
       for (int i = 0; i < WRAP_COUNT; i++) wrapper_descs[i] = nullptr;
       selector_list = nullptr;
       circcer_count = 0;
@@ -6492,6 +6494,30 @@ void eval_call_mod(ChartWorkspace &ws, int start)
    }
 }
 
+uint32_t retag_seq_root_as_cont(ChartWorkspace &ws, uint32_t ast_idx)
+{
+   if (ast_idx == NO_AST || !ws.bank->conc_sequential_cont) return ast_idx;
+   AstNode copy = ws.ast_nodes[ast_idx];
+   if (copy.kind != ui_concept_select ||
+       copy.concept_ptr != ws.bank->conc_sequential) {
+      return ast_idx;
+   }
+   copy.concept_ptr = ws.bank->conc_sequential_cont;
+   return ws.alloc_ast(copy);
+}
+
+SpanChannelSummary retag_seq_summary_as_cont(
+   ChartWorkspace &ws,
+   const SpanChannelSummary &s)
+{
+   SpanChannelSummary out = s;
+   out.primary_ast = retag_seq_root_as_cont(ws, s.primary_ast);
+   for (uint8_t t = 0; t < s.num_ties; t++) {
+      out.tie_asts[t] = retag_seq_root_as_cont(ws, s.tie_asts[t]);
+   }
+   return out;
+}
+
 void eval_call_seq(ChartWorkspace &ws, int start)
 {
    SpanEntry &se = ws.slot(NT_CALL_SEQ, start);
@@ -6542,8 +6568,10 @@ void eval_call_seq(ChartWorkspace &ws, int start)
                const SpanChannelSummary &rc = ro.ch[rch];
                if (!rc.has_best()) continue;
                ChannelKind out_ch = combine_new_syntax_channel(lch, rch);
+               SpanChannelSummary rc_use =
+                  ro.is_sequential ? retag_seq_summary_as_cont(ws, rc) : rc;
                SpanChannelSummary ns = pair_summary(
-                  ws, c_seq, empty_opts, seq_rank, lc, rc, 1,
+                  ws, c_seq, empty_opts, seq_rank, lc, rc_use, 1,
                   TextSpan::from(start, ro.end_pos));
                for (uint8_t t = 0; t < ns.num_ties; t++) {
                   ws.ast_nodes[ns.tie_asts[t]].is_bare_seq = true;
@@ -6574,6 +6602,9 @@ void eval_call_seq(ChartWorkspace &ws, int start)
                   uint32_t r_rep = re.rep_ast();
                   uint32_t rep = NO_AST;
                   if (r_rep != NO_AST) {
+                     if (ws.ast_nodes[r_rep].is_bare_seq) {
+                        r_rep = retag_seq_root_as_cont(ws, r_rep);
+                     }
                      rep = ws.make_wrap(
                         c_seq, empty_opts, lc.primary_ast, r_rep, lc.indent,
                         seq_rank);
@@ -6598,10 +6629,13 @@ void eval_call_seq(ChartWorkspace &ws, int start)
                TextSpan sp = (lead.empty() && src.full_ext.empty())
                              ? TextSpan::from(start, ws.user_len)
                              : TextSpan();
+               uint32_t r_ast = src.is_bare_seq
+                                ? retag_seq_root_as_cont(ws, src.ast_idx)
+                                : src.ast_idx;
                for (uint8_t t = 0; t < lc.num_ties && t < MAX_EXACT_TIES; t++) {
                   ShowChartItem sc = src;
                   sc.ast_idx = ws.make_wrap(
-                     c_seq, empty_opts, lc.tie_asts[t], src.ast_idx,
+                     c_seq, empty_opts, lc.tie_asts[t], r_ast,
                      lc.indent || sc.indent, seq_rank, sp);
                   ws.ast_nodes[sc.ast_idx].is_bare_seq = true;
                   sc.is_bare_seq = true;
@@ -7740,6 +7774,7 @@ void NewParser::initialize(const NewParserVocab &vocab)
          }
       }
    }
+   bank.conc_sequential_cont = vocab.concept_sequential_cont;
    bank.all_concept_count = all_cl.size();
    bank.level_concept_count = lvl_cl.size();
 

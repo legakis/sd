@@ -2890,6 +2890,7 @@ NewParserVocab make_session_new_parser_vocab(dance_level level)
    v.number_of_circcers = number_of_circcers;
 
    v.concept_descriptors = concept_descriptor_table;
+   v.concept_sequential_cont = &concept_sequential_cont;
    v.concept_kinds = concept_table;
    v.useful_concept_indices = useful_concept_indices;
 

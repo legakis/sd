@@ -1723,8 +1723,20 @@ void ui_utils::print_recurse(parse_block *thing, int print_recurse_arg)
          local_cptr = next_cptr;
 
          if (k == concept_sequential) {
-            if (request_final_space) writestuff(" ");
-            print_recurse(local_cptr, PRINT_RECURSE_STAR);
+            while (local_cptr && local_cptr->concept_ptr &&
+                   local_cptr->concept_ptr->kind == concept_sequential &&
+                   local_cptr->concept_ptr->arg1 != 0 &&
+                   local_cptr->subsidiary_root) {
+               if (request_final_space) writestuff(" ");
+               print_recurse(local_cptr->next, 0);
+               writestuff(" ;");
+               request_final_space = true;
+               local_cptr = local_cptr->subsidiary_root;
+            }
+            if (local_cptr) {
+               if (request_final_space) writestuff(" ");
+               print_recurse(local_cptr, PRINT_RECURSE_STAR);
+            }
             writestuff(")");
             break;
          }

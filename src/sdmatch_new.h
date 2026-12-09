@@ -85,14 +85,6 @@ enum NewParserMenuKind {
 //      `parse_state`, `calling_level`). Pass `callbacks == nullptr` for pure
 //      syntactic parsing with zero engine state touched.
 
-//   3. Multi-call sequences (`a ; b ; c`): `Sd`'s `concept_sequential` is binary
-//      (`fraction_info(2)`), so 3+ calls nest right-associatively as
-//      `seq(a, seq(b, c))`. Whole-call concepts (`stable`, `as couples`, etc.)
-//      work for any length, but fractional/part-based concepts (`1/3`,
-//      `initially`, `finally`) see 2 parts rather than N. True N-part sequences
-//      require extending `Sd`'s engine (`modifier_block`, `parse_block`,
-//      `do_concept_sequential`, and `sdutil.cpp`).
-
 struct NewParserVocab {
    dance_level target_level;
    bool no_c3x;
@@ -106,6 +98,7 @@ struct NewParserVocab {
    uint32_t number_of_circcers;
 
    const concept_descriptor *concept_descriptors;
+   const concept_descriptor *concept_sequential_cont = nullptr;
    const concept_table_item *concept_kinds;
    const int *useful_concept_indices;
 

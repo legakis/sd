@@ -108,6 +108,8 @@ const concept_descriptor concept_special_piecewise = {
    ">>SPECIALPIECEWISE<<", concept_meta,                  0, l_dontshow, UC_none, meta_key_piecewise};
 const concept_descriptor concept_special_z = {
    ">>SPECIAL_Z<<", concept_misc_distort,                 1, l_dontshow, UC_none, 0, 0, 0, 16+1};
+const concept_descriptor concept_sequential_cont = {
+   ">>SEQ_CONT<<", concept_sequential,                    0, l_mainstream, UC_none, 1};
 
 
 

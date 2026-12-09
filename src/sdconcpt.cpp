@@ -5115,18 +5115,37 @@ static void do_call_in_series_and_update_bits(setup *result) THROW_DECL
 
 
 
+static void collect_sequential_parts(
+   parse_block *parseptr,
+   std::vector<parse_block *> &parts)
+{
+   parts.clear();
+   for_each_sequential_part(
+      parseptr, [&](parse_block *part) { parts.push_back(part); });
+}
+
 static void do_concept_sequential(
    setup *ss,
    parse_block *parseptr,
    setup *result) THROW_DECL
 {
-   fraction_info zzz(2);
+   std::vector<parse_block *> parts;
+   collect_sequential_parts(parseptr, parts);
+   if (parts.empty())
+      fail("Incomplete parse.");
+   fraction_info zzz(parts.size());
 
    if (!ss->cmd.cmd_fraction.is_null()) {
-      zzz.get_fraction_info(ss->cmd.cmd_fraction,
-                            CFLAG1_VISIBLE_FRACTION_MASK / CFLAG1_VISIBLE_FRACTION_BIT,
-                            weirdness_off);
+      parse_block **restrained_concept_p =
+         (ss->cmd.cmd_misc3_flags & CMD_MISC3__RESTRAIN_CRAZINESS) ?
+         &ss->cmd.restrained_concept : nullptr;
+      zzz.get_fraction_info(
+         ss->cmd.cmd_fraction,
+         CFLAG1_VISIBLE_FRACTION_MASK / CFLAG1_VISIBLE_FRACTION_BIT,
+         weirdness_off,
+         restrained_concept_p);
    }
+   ss->cmd.cmd_misc3_flags &= ~CMD_MISC3__RESTRAIN_CRAZINESS;
 
    zzz.m_first_call = !zzz.m_reverse_order;
 
@@ -5154,8 +5173,8 @@ static void do_concept_sequential(
       finalheritzero.herit = 0ULL;
       finalheritzero.final = (finalflags) 0;
 
-      // The fetch number is 0 or 1.  Depending on which it is, get the proper parse pointer.
-      if (fetch_number != 0) result->cmd.parseptr = parseptr->subsidiary_root;
+      // Select the parse pointer for this part (0 .. parts.size()-1).
+      result->cmd.parseptr = parts[fetch_number];
 
       // And now get the call.  Though it might seem that do_stuff_inside_sequential_call
       // will get it, the assumption-propagating code requires that it already be in place.
@@ -8599,7 +8618,8 @@ static void do_concept_meta(
                uint32_t revrand = key-meta_key_random;
 
                index++;
-               if (index > 7) fail("Sorry, can't handle this number.");
+               if (index > (int) (CMD_FRAC_PART_MASK / CMD_FRAC_PART_BIT) - 1)
+                  fail("Sorry, can't handle this number.");
                copy_cmd_preserve_elong_and_expire(ss, result);
 
                // If concept is "[reverse] random" and this is an even/odd-numbered part,
