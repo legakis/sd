@@ -1301,6 +1301,20 @@ void ui_utils::print_recurse(parse_block *thing, int print_recurse_arg)
          last_was_l_type = false;
          comma_after_next_concept = 0;
       }
+      else if (item == &concept_centers_concept &&
+               configuration::history &&
+               configuration::history[1].get_startinfo_specific()->into_the_middle) {
+         if (request_final_space) writestuff(" ");
+         writestuff(configuration::history[1].get_startinfo_specific()->name);
+         writestuff(" ");
+         if (local_cptr->next)
+            local_cptr->next->setup_for_print = local_cptr->setup_for_print;
+         local_cptr = local_cptr->next;
+         request_final_space = false;
+         last_was_t_type = false;
+         last_was_l_type = false;
+         comma_after_next_concept = 0;
+      }
       else if (k > marker_end_of_list) {
          // This is a concept.
          bool force = false;
@@ -3047,8 +3061,23 @@ popup_return ui_utils::do_header_popup(std::string *dest)
 }
 
 
+void initialize_starting_sequence(int start_kind)
+{
+   configuration::initialize_history(start_kind);   // Clear the position history.
+   configuration::history[1].init_warnings_specific();
+   configuration::history[1].init_resolve();
+   active_phantoms_in_this_sequence = 0;
+   // Put the people into their starting position.
+   configuration::history[1].state =
+      *configuration::history[1].get_startinfo_specific()->the_setup_p;
+   two_couple_calling = (attr::klimit(configuration::history[1].state.kind) < 4);
+   configuration::history[1].state_is_valid = true;
+}
+
+
 void ui_utils::run_program(iobase & ggg)
 {
+   std::vector<modifier_block> pending_startup_call;
    no_erase_before_this = 0;
    global_error_flag = (error_flag_type) 0;
    interactivity = interactivity_normal;
@@ -3148,6 +3177,7 @@ void ui_utils::run_program(iobase & ggg)
       }
 
       if (global_error_flag) {
+         pending_startup_call.clear();
          // The call we were trying to do has failed.  Abort it and display the error message.
 
          if (interactivity == interactivity_database_init ||
@@ -3217,6 +3247,9 @@ void ui_utils::run_program(iobase & ggg)
 
    new_sequence:
 
+      pending_startup_call.clear();
+      two_couple_calling = false;
+
       // Here to start a fresh sequence.  If first time, or if we got here
       // by clicking on "abort", the screen has been cleared.  Otherwise,
       // it shows the last sequence that we wrote.
@@ -3247,6 +3280,9 @@ void ui_utils::run_program(iobase & ggg)
       // Query for the starting setup.
 
       global_reply = ggg.get_startup_command();
+
+      if (global_reply.majorpart == ui_start_select && matcher_p)
+         matcher_p->take_pending_startup_call(pending_startup_call);
 
       if (global_reply.majorpart == ui_command_select && global_reply.minorpart == command_quit) goto normal_exit;
       if (global_reply.majorpart != ui_start_select) goto normal_exit;           // Huh?
@@ -3410,14 +3446,7 @@ void ui_utils::run_program(iobase & ggg)
       // start_select_h1p2p ... start_select_as_they_are.  We will put
       // that into the startinfo stuff in the history.
 
-      configuration::initialize_history(global_reply.minorpart);   // Clear the position history.
-      configuration::history[1].init_warnings_specific();
-      configuration::history[1].init_resolve();
-      active_phantoms_in_this_sequence = 0;
-      // Put the people into their starting position.
-      configuration::history[1].state = *configuration::history[1].get_startinfo_specific()->the_setup_p;
-      two_couple_calling = (attr::klimit(configuration::history[1].state.kind) < 4);
-      configuration::history[1].state_is_valid = true;
+      initialize_starting_sequence(global_reply.minorpart);
 
       written_history_items = -1;
       no_erase_before_this = 1;
@@ -3460,7 +3489,32 @@ void ui_utils::run_program(iobase & ggg)
 
       // Check for first call given to heads or sides only.
 
-      if ((config_history_ptr == 1) && configuration::history[1].get_startinfo_specific()->into_the_middle)
+      if (!pending_startup_call.empty()) {
+         std::vector<modifier_block> startup_call;
+         startup_call.swap(pending_startup_call);
+         there_is_a_call = false;
+         bool failed_dep = deposit_call_tree(
+            startup_call.data(), nullptr,
+            DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT);
+         if (failed_dep)
+            goto start_cycle;
+         // Startup trees accepted by can_accept_enter() are complete calls;
+         // keep defensive checks in case a subcall deposition leaves stack.
+         if (there_is_a_call) {
+            parse_state.topcallflags1 = the_topcallflags;
+            if (parse_state.parse_stack_index == 0) {
+               parse_state.concept_write_ptr =
+                  &((*parse_state.concept_write_ptr)->next);
+               toplevelmove();
+               finish_toplevelmove();
+               config_history_ptr++;
+               goto start_cycle;
+            }
+            pop_second_call_parse_stack(true);
+         }
+      }
+      else if ((config_history_ptr == 1) &&
+               configuration::history[1].get_startinfo_specific()->into_the_middle)
          deposit_concept(&concept_centers_concept);
 
       // Come here to get a concept or call or whatever from the user.

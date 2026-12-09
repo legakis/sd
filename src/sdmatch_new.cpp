@@ -556,6 +556,8 @@ struct MatcherTrieBank {
    int num_resolves;
    int num_commands;
    int num_selector_menu;
+   int startup_heads_idx;
+   int startup_sides_idx;
 
    void reset()
    {
@@ -600,6 +602,8 @@ struct MatcherTrieBank {
       num_resolves = 0;
       num_commands = 0;
       num_selector_menu = 0;
+      startup_heads_idx = -1;
+      startup_sides_idx = -1;
    }
 };
 
@@ -1538,6 +1542,8 @@ void build_flat_menu_tries(
    bank.num_resolves = vocab.number_of_resolve_commands;
    bank.num_commands = vocab.num_command_commands;
    bank.num_selector_menu = vocab.selector_menu_list ? sel_len : 0;
+   bank.startup_heads_idx = -1;
+   bank.startup_sides_idx = -1;
 
    for (const MenuSpec &ms : menus) {
       bld_begin(sc);
@@ -1548,6 +1554,14 @@ void build_flat_menu_tries(
          item.kind = ms.kind;
          item.index = i;
          compile_pattern_into_trie(sc, item, ms.arr[i], sec, i, false, false);
+         if (ms.kind == ui_start_select && vocab.startup_command_values) {
+            if (vocab.startup_command_values[i] == start_select_heads_start) {
+               bank.startup_heads_idx = i;
+            }
+            else if (vocab.startup_command_values[i] == start_select_sides_start) {
+               bank.startup_sides_idx = i;
+            }
+         }
       }
       bld_finish_into(sc, pools, *ms.trie);
    }
@@ -2305,6 +2319,7 @@ struct AstNode {
    bool indent;
    bool is_inline_wrapper = false;
    bool is_postfix_concept = false;
+   bool is_bare_seq = false;
    int32_t splice_frame_idx = -1;
    TextSpan span;
    RankKey rank_key;
@@ -5597,6 +5612,11 @@ void eval_delimited_group(
          std::string ext = ie.proper_lcp;
          if (out_leaf) ext += close_ch;
          uint32_t rep = ie.rep_ast();
+         if (rep != NO_AST && ws.ast_nodes[rep].is_bare_seq) {
+            AstNode copy = ws.ast_nodes[rep];
+            copy.is_bare_seq = false;
+            rep = ws.alloc_ast(copy);
+         }
          ext_record_proper(
             ws, se.ext[tgt_ch], ie.proper_count, ie.best_partial_yield,
             ie.best_partial_yield_count, rep, ie.rep_indent(), ext,
@@ -5660,6 +5680,7 @@ void eval_delimited_group(
          for (uint8_t t = 0; t < gs.num_ties; t++) {
             AstNode copy = ws.ast_nodes[gs.tie_asts[t]];
             copy.span = grp_span;
+            copy.is_bare_seq = false;
             gs.tie_asts[t] = ws.alloc_ast(copy);
          }
          gs.primary_ast = gs.tie_asts[0];
@@ -6524,6 +6545,9 @@ void eval_call_seq(ChartWorkspace &ws, int start)
                SpanChannelSummary ns = pair_summary(
                   ws, c_seq, empty_opts, seq_rank, lc, rc, 1,
                   TextSpan::from(start, ro.end_pos));
+               for (uint8_t t = 0; t < ns.num_ties; t++) {
+                  ws.ast_nodes[ns.tie_asts[t]].is_bare_seq = true;
+               }
                add_completed_outcome(ws, se.outcomes, out_ch, ro.end_pos, true, ns);
                if (ro.end_pos == ws.user_len && !ws.showing) {
                   ext_record_exact_summary(ws, se.ext[out_ch], ns);
@@ -6553,6 +6577,7 @@ void eval_call_seq(ChartWorkspace &ws, int start)
                      rep = ws.make_wrap(
                         c_seq, empty_opts, lc.primary_ast, r_rep, lc.indent,
                         seq_rank);
+                     ws.ast_nodes[rep].is_bare_seq = true;
                   }
                   ext_record_proper(
                      ws, tgt, sat_mul_u32(lc.exact_count, re.proper_count),
@@ -6578,6 +6603,7 @@ void eval_call_seq(ChartWorkspace &ws, int start)
                   sc.ast_idx = ws.make_wrap(
                      c_seq, empty_opts, lc.tie_asts[t], src.ast_idx,
                      lc.indent || sc.indent, seq_rank, sp);
+                  ws.ast_nodes[sc.ast_idx].is_bare_seq = true;
                   sc.is_bare_seq = true;
                   sc.from_call = true;
                   sc.full_ext = lead + sc.full_ext;
@@ -6634,6 +6660,140 @@ const SpanEntry &eval_span(ChartWorkspace &ws, ChartNT nt, int start)
    return se;
 }
 
+void walk_startup_prefix_call(
+   ChartWorkspace &ws,
+   const char *kw,
+   int kw_len,
+   int startup_idx,
+   ChartParseCollectors &col)
+{
+   if (startup_idx < 0) return;
+
+   int check_len = (ws.user_len < kw_len) ? ws.user_len : kw_len;
+   for (int i = 0; i < check_len; i++) {
+      if (ascii_lower(ws.user[i]) != ascii_lower(kw[i])) return;
+   }
+
+   auto make_st_node = [&](uint32_t inner_idx, bool allow_empty) -> uint32_t {
+      if (!allow_empty && inner_idx == NO_AST) return NO_AST;
+      AstNode st;
+      st.kind = ui_start_select;
+      st.index = startup_idx;
+      st.call_ptr = nullptr;
+      st.opts.initialize();
+      if (inner_idx != NO_AST &&
+          ws.ast_nodes[inner_idx].is_bare_seq &&
+          ws.ast_nodes[inner_idx].kind == ui_concept_select &&
+          ws.ast_nodes[inner_idx].concept_ptr &&
+          ws.ast_nodes[inner_idx].concept_ptr->kind == concept_sequential &&
+          ws.ast_nodes[inner_idx].sec_ast != NO_AST) {
+         st.concept_ptr = ws.ast_nodes[inner_idx].concept_ptr;
+         st.next_ast = ws.ast_nodes[inner_idx].next_ast;
+         st.sec_ast = ws.ast_nodes[inner_idx].sec_ast;
+      }
+      else {
+         st.concept_ptr = nullptr;
+         st.next_ast = inner_idx;
+         st.sec_ast = NO_AST;
+      }
+      st.indent = (inner_idx != NO_AST) && ws.ast_nodes[inner_idx].indent;
+      st.span = TextSpan::from(0, ws.user_len);
+      st.rank_key = RankKey(0, startup_idx, 1);
+      return ws.alloc_ast(st);
+   };
+
+   // "heads"/"sides" typed (partly) with nothing after: offer "<kw> <ANYTHING>".
+   auto emit_stub = [&](bool silent, const std::string &rest, bool sp_ok) {
+      if (ws.showing) {
+         ShowChartItem sc;
+         sc.sort_key.push_back(RankKey(0, startup_idx, 0));
+         sc.is_alias = silent;
+         sc.ast_idx = make_st_node(NO_AST, true);
+         sc.full_ext = rest + "<ANYTHING>";
+         col.shows.push(sc, silent);
+      }
+      else {
+         ext_record_proper(
+            ws, col.ext[silent ? CH_SILENT : CH_UNBRACK], 1, 1, 1, NO_AST,
+            false, rest, sp_ok, false);
+      }
+   };
+
+   if (ws.user_len <= kw_len) {
+      emit_stub(false, std::string(&kw[ws.user_len]) + " ", ws.user_len == kw_len);
+      return;
+   }
+
+   int sub_pos = -1;
+   bool prefix_silent = false;
+   if (ws.user[kw_len] == ' ') {
+      sub_pos = kw_len + 1;
+   }
+   else if (ws.user[kw_len] == ',') {
+      if (kw_len + 1 == ws.user_len) {
+         emit_stub(true, " ", true);
+         return;
+      }
+      sub_pos = (ws.user[kw_len + 1] == ' ') ? (kw_len + 2) : (kw_len + 1);
+      prefix_silent = true;
+   }
+   else {
+      return;
+   }
+
+   bool saved_two_couple = ws.two_couple_calling;
+   ws.two_couple_calling = false;
+   const SpanEntry &seq = eval_span(ws, NT_CALL_SEQ, sub_pos);
+   ws.two_couple_calling = saved_two_couple;
+
+   if (ws.showing) {
+      seq.shows.for_each([&](ShowChartItem sc, bool src_sil) {
+         bool to_sil = src_sil || prefix_silent;
+         sc.ast_idx = make_st_node(sc.ast_idx, false);
+         if (!sc.sort_key.empty()) {
+            sc.sort_key[0] = sc.sort_key[0].with_section(1);
+         }
+         if (to_sil) sc.is_alias = true;
+         col.shows.push(sc, to_sil);
+      });
+      return;
+   }
+
+   ChannelKind base_out_ch = prefix_silent ? CH_SILENT : CH_UNBRACK;
+   for_each_collapsed_child_ext(
+      ws, seq, base_out_ch,
+      [&](const ChartExtAgg &src, ChannelKind dst_ch) {
+         ChartExtAgg &dst = col.ext[dst_ch];
+         if (src.best_exact.valid()) {
+            uint8_t ey = add_yield(1, src.best_exact.exact_min_yield);
+            for (uint8_t t = 0; t < src.best_exact.num_ties; t++) {
+               uint32_t ast = make_st_node(src.best_exact.tie_asts[t], false);
+               ext_record_exact(
+                  ws, dst, ast, ey, true, src.best_exact.indent);
+            }
+            if (src.exact_count > src.best_exact.num_ties) {
+               uint32_t ex = src.exact_count - src.best_exact.num_ties;
+               dst.exact_count = sat_add(dst.exact_count, ex);
+               dst.total_count = sat_add(dst.total_count, ex);
+            }
+            if (src.exact_count == src.total_count &&
+                src.min_yield_count > src.best_exact.num_ties) {
+               merge_yield_pair(
+                  dst.min_yield, dst.min_yield_count, ey,
+                  src.min_yield_count - src.best_exact.num_ties);
+            }
+         }
+         if (src.space_ok) dst.space_ok = true;
+         if (src.proper_count > 0) {
+            uint32_t rep = make_st_node(src.best_partial_ast, false);
+            ext_record_proper(
+               ws, dst, src.proper_count, add_yield(1, src.best_partial_yield),
+               src.best_partial_yield_count, rep, src.best_partial_indent,
+               src.proper_lcp, src.space_ok, false);
+         }
+      });
+}
+
 struct SpecialMenuInfo {
    const PrefixTrie *trie;
    int empty_count;
@@ -6660,8 +6820,11 @@ SpecialMenuInfo lookup_special_menu(
       return {&bank.cardinal_trie, NUM_CARDINALS};
    case e_np_selectors:
       return {&bank.selector_menu_trie, bank.num_selector_menu};
-   case e_np_startup_commands:
-      return {&bank.startup_trie, bank.num_startups};
+   case e_np_startup_commands: {
+      int extra = (bank.startup_heads_idx >= 0 ? 1 : 0) +
+                  (bank.startup_sides_idx >= 0 ? 1 : 0);
+      return {&bank.startup_trie, bank.num_startups + extra};
+   }
    case e_np_resolve_commands:
       return {&bank.resolve_trie, bank.num_resolves};
    default:
@@ -6721,6 +6884,10 @@ void run_query_for_menu(
          ws, *sm.trie, is_popup_menu(which_commands), col);
    }
 
+   if (which_commands == e_np_startup_commands) {
+      walk_startup_prefix_call(ws, "heads", 5, ws.bank->startup_heads_idx, col);
+      walk_startup_prefix_call(ws, "sides", 5, ws.bank->startup_sides_idx, col);
+   }
 }
 
 void filter_silent_shows_against_canon(

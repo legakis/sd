@@ -37,6 +37,8 @@
 //    ===================================================================
 
 
+#include <vector>
+
 enum parser_mode_kind {
    e_parser_legacy,
    e_parser_new,
@@ -90,6 +92,7 @@ public:
    bool verify_call_tree(const modifier_block *tree);
    bool subcalls_are_complete() const;
    bool can_accept_enter(int matches) const;
+   void take_pending_startup_call(std::vector<modifier_block> &out);
 
    void record_a_match();
 

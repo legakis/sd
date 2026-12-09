@@ -116,6 +116,7 @@ struct NewParserVocab {
    const Cstring *ordinals;
 
    const Cstring *startup_commands;
+   const start_select_kind *startup_command_values;
    int num_startup_commands;
    const Cstring *resolve_command_strings;
    int number_of_resolve_commands;

@@ -976,6 +976,89 @@ void matcher_initialize()
 
 
 
+namespace {
+
+struct ScopedStartupVerifyContext {
+   interactivity_state saved_interactivity;
+   int saved_hist_ptr;
+   int saved_written_items;
+   int saved_low_lim;
+   bool saved_two_couple;
+   int saved_phantoms;
+   configuration saved_h1;
+   configuration saved_h2;
+   parse_state_type saved_ps;
+   parse_block *outer_mark;
+
+   explicit ScopedStartupVerifyContext(int start_kind) :
+      saved_interactivity(interactivity),
+      saved_hist_ptr(config_history_ptr),
+      saved_written_items(written_history_items),
+      saved_low_lim(configuration::whole_sequence_low_lim),
+      saved_two_couple(two_couple_calling),
+      saved_phantoms(active_phantoms_in_this_sequence),
+      saved_h1(configuration::history[1]),
+      saved_h2(configuration::history[2]),
+      saved_ps(parse_state),
+      outer_mark(parse_block::get_parse_block_mark())
+   {
+      interactivity = interactivity_verify;
+      initialize_starting_sequence(start_kind);
+      initialize_parse();
+   }
+
+   ~ScopedStartupVerifyContext()
+   {
+      release_parse_blocks_to_mark(outer_mark);
+      parse_state = saved_ps;
+      configuration::history[1] = saved_h1;
+      configuration::history[2] = saved_h2;
+      active_phantoms_in_this_sequence = saved_phantoms;
+      two_couple_calling = saved_two_couple;
+      configuration::whole_sequence_low_lim = saved_low_lim;
+      written_history_items = saved_written_items;
+      config_history_ptr = saved_hist_ptr;
+      interactivity = saved_interactivity;
+   }
+};
+
+struct StartupDepositTree {
+   modifier_block centers_mb;
+   modifier_block seq_mb;
+   const modifier_block *root = nullptr;
+
+   explicit StartupDepositTree(const modifier_block *start_mb)
+   {
+      if (!start_mb || !start_mb->packed_next_conc_or_subcall) return;
+      centers_mb.kind = ui_concept_select;
+      centers_mb.index = 0;
+      centers_mb.call_ptr = nullptr;
+      centers_mb.concept_ptr = &concept_centers_concept;
+      centers_mb.call_conc_options.initialize();
+      centers_mb.packed_next_conc_or_subcall =
+         start_mb->packed_next_conc_or_subcall;
+      centers_mb.packed_secondary_subcall = nullptr;
+      centers_mb.gc_ptr = nullptr;
+
+      if (start_mb->packed_secondary_subcall && start_mb->concept_ptr) {
+         seq_mb.kind = ui_concept_select;
+         seq_mb.index = 0;
+         seq_mb.call_ptr = nullptr;
+         seq_mb.concept_ptr = start_mb->concept_ptr;
+         seq_mb.call_conc_options.initialize();
+         seq_mb.packed_next_conc_or_subcall = &centers_mb;
+         seq_mb.packed_secondary_subcall = start_mb->packed_secondary_subcall;
+         seq_mb.gc_ptr = nullptr;
+         root = &seq_mb;
+      }
+      else {
+         root = &centers_mb;
+      }
+   }
+};
+
+}  // namespace
+
 /*
  * Return TRUE if the specified call tree appears to be legal in the
  * current context.
@@ -986,6 +1069,21 @@ bool matcher_class::verify_call_tree(const modifier_block *tree)
    if (!tree || interactivity == interactivity_database_init ||
        !configuration::history || history_allocation < 3)
       return true;
+
+   if (tree->kind == ui_start_select &&
+       tree->packed_next_conc_or_subcall &&
+       startup_command_values &&
+       tree->index >= 0 && tree->index < num_startup_commands) {
+      start_select_kind sk = startup_command_values[tree->index];
+      if (sk > start_select_two_couple)
+         return true;
+      ScopedStartupVerifyContext guard(sk);
+      if (configuration::history[1].get_startinfo_specific()->into_the_middle) {
+         StartupDepositTree dt(tree);
+         return verify_call_tree(dt.root);
+      }
+      return verify_call_tree(tree->packed_next_conc_or_subcall);
+   }
 
    if ((tree->kind != ui_call_select && tree->kind != ui_concept_select) ||
        !parse_state.concept_write_ptr)
@@ -1096,6 +1194,17 @@ bool matcher_class::verify_call()
 
 static bool modifier_subcalls_complete(const modifier_block *mb, bool in_subcall)
 {
+   if (mb && mb->kind == ui_start_select && !in_subcall) {
+      if (mb->packed_secondary_subcall) {
+         return mb->packed_next_conc_or_subcall &&
+                modifier_subcalls_complete(mb->packed_next_conc_or_subcall, true) &&
+                modifier_subcalls_complete(mb->packed_secondary_subcall, true);
+      }
+      if (mb->packed_next_conc_or_subcall)
+         return modifier_subcalls_complete(mb->packed_next_conc_or_subcall, true);
+      return true;
+   }
+
    while (mb) {
       if (mb->kind == ui_call_select) {
          return (!mb->packed_next_conc_or_subcall ||
@@ -1153,6 +1262,21 @@ bool matcher_class::can_accept_enter(int matches) const
 
    return true;
 }
+
+
+void matcher_class::take_pending_startup_call(std::vector<modifier_block> &out)
+{
+   if (m_final_result.valid &&
+       m_final_result.match.kind == ui_start_select &&
+       m_final_result.match.packed_next_conc_or_subcall != nullptr) {
+      StartupDepositTree dt(&m_final_result.match);
+      snapshot_modifier_tree(dt.root, out);
+      m_final_result.match.packed_next_conc_or_subcall = nullptr;
+      m_final_result.match.packed_secondary_subcall = nullptr;
+   }
+}
+
+
 
 
 /*
@@ -2776,6 +2900,7 @@ NewParserVocab make_session_new_parser_vocab(dance_level level)
    v.ordinals = ordinals;
 
    v.startup_commands = startup_commands;
+   v.startup_command_values = startup_command_values;
    v.num_startup_commands = num_startup_commands;
    v.resolve_command_strings = resolve_command_strings;
    v.number_of_resolve_commands = number_of_resolve_commands;

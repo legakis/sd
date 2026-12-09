@@ -6151,6 +6151,7 @@ SDLIB_API extern void reset_parse_tree(parse_block *original_tree, parse_block *
 SDLIB_API void randomize_couple_colors();
 SDLIB_API void string_copy(char **dest, Cstring src);
 SDLIB_API extern void initialize_parse();
+SDLIB_API void initialize_starting_sequence(int start_kind);
 SDLIB_API extern uint32_t translate_selector_fields(parse_block *xx, uint32_t mask);
 SDLIB_API extern bool fix_up_call_for_fidelity_test(const setup *old, const setup *nuu, uint32_t &global_status);
 

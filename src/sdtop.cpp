@@ -6874,6 +6874,16 @@ void toplevelmove() THROW_DECL
 
    newhist.init_warnings_specific();
 
+   struct ScopedRestoreSeqNext {
+      parse_block *parent;
+      parse_block *saved;
+
+      ~ScopedRestoreSeqNext()
+      {
+         if (parent) parent->next = saved;
+      }
+   } restore_seq_next{nullptr, nullptr};
+
    // If we are starting a sequence with the "so-and-so into the center and do whatever"
    // flag on, and this call is a "sequence starter", take special action.
 
@@ -6881,16 +6891,27 @@ void toplevelmove() THROW_DECL
 
       // claim that config_history_ptr == 1
 
-      parse_state.topcallflags1 = 0;
-      parse_block *cnext = conceptptr->next;
+      parse_block *centers_pb = conceptptr;
+      bool wrapped_in_seq = false;
+      if (conceptptr && conceptptr->concept_ptr &&
+          conceptptr->concept_ptr->kind == concept_sequential &&
+          conceptptr->next &&
+          conceptptr->next->concept_ptr == &concept_centers_concept) {
+         centers_pb = conceptptr->next;
+         wrapped_in_seq = true;
+      }
 
-      if (!check_for_centers_concept(parse_state.topcallflags1, cnext, &starting_setup.cmd)) {
+      parse_state.topcallflags1 = 0;
+      parse_block *cnext = centers_pb ? centers_pb->next : nullptr;
+
+      if (cnext &&
+          !check_for_centers_concept(parse_state.topcallflags1, cnext, &starting_setup.cmd)) {
          if (cnext->call &&
              (cnext->call->the_defn.schema == schema_concentric_specialpromenade ||
               cnext->call->the_defn.schema == schema_cross_concentric_specialpromenade)) {
-            conceptptr->concept_ptr = (configuration::current_config().startinfoindex == start_select_sides_start) ?
+            centers_pb->concept_ptr = (configuration::current_config().startinfoindex == start_select_sides_start) ?
                &concept_sides_concept : &concept_heads_concept;
-            conceptptr->options.who.who[0] = (selector_kind) conceptptr->concept_ptr->arg1;
+            centers_pb->options.who.who[0] = (selector_kind) centers_pb->concept_ptr->arg1;
 
             starting_setup.kind = configuration::startinfolist[start_select_as_they_are].the_setup_p->kind;
             starting_setup.rotation = configuration::startinfolist[start_select_as_they_are].the_setup_p->rotation;
@@ -6898,6 +6919,11 @@ void toplevelmove() THROW_DECL
             memcpy(starting_setup.people,
                    configuration::startinfolist[start_select_as_they_are].the_setup_p->people,
                    sizeof(personrec)*MAX_PEOPLE);
+         }
+         else if (wrapped_in_seq) {
+            restore_seq_next.parent = conceptptr;
+            restore_seq_next.saved = centers_pb;
+            conceptptr->next = centers_pb->next;
          }
          else {
             conceptptr = conceptptr->next;
