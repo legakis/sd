@@ -920,32 +920,7 @@ extern bool query_for_call()
 
    if (parse_state.parse_stack_index != 0) {
       /* Set stuff up for reading second call and its concepts. */
-
-      /* Create a new parse block, point concept_write_ptr at its contents. */
-      /* Fill in the pointer to the second parse block. */
-
-      parse_state.concept_write_ptr = parse_state.parse_stack[--parse_state.parse_stack_index].concept_write_save_ptr;
-
-      (*parse_state.concept_write_ptr)->subsidiary_root = (parse_block *) 0;
-      parse_state.concept_write_base = &(*parse_state.concept_write_ptr)->subsidiary_root;
-      parse_state.concept_write_ptr = parse_state.concept_write_base;
-      *parse_state.concept_write_ptr = (parse_block *) 0;
-
-      parse_state.call_list_to_use = call_list_any;
-
-      switch (parse_state.parse_stack[parse_state.parse_stack_index].save_concept_kind) {
-      case concept_centers_and_ends:
-         parse_state.specialprompt = "ENTER CALL FOR OUTSIDES";
-         break;
-      case concept_on_your_own:
-         parse_state.specialprompt = "ENTER SECOND (CENTERS) CALL";
-         break;
-      default:
-         parse_state.specialprompt = "ENTER SECOND CALL";
-         break;
-      }
-
-      parse_state.topcallflags1 = 0;          /* Erase anything we had -- it is meaningless now. */
+      pop_second_call_parse_stack(true);
       goto recurse_entry;
    }
 
@@ -1006,6 +981,7 @@ extern int sdmain(int argc, char *argv[], iobase & ggg)
       printf("-new_style_filename         use long file name, as in \"" SEQUENCE_FILENAME "_MS.txt\"\n");
       printf("-db <filename>              calls database file (def \"" DATABASE_FILENAME "\")\n");
       printf("-sequence_num <n>           use this initial sequence number\n");
+      printf("-parser <legacy|new|verify> select input parser mode\n");
 
       ggg.display_help(); // Get any others that the UI wants to tell us about.
       just_get_out_of_here = true;

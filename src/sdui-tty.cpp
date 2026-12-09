@@ -758,16 +758,7 @@ static bool get_user_input(const char *prompt, int which)
             return true;
          }
 
-         /* We forbid a match consisting of two or more "direct parse" concepts, such as
-            "grand cross".  Direct parse concepts may only be stacked if they are followed
-            by a call.  The "match.next" field indicates that direct parse concepts
-            were stacked. */
-
-         if ((matches == 1 || matches - matcher.m_yielding_matches == 1 || matcher.m_final_result.exact) &&
-             ((!matcher.m_final_result.match.packed_next_conc_or_subcall &&
-               !matcher.m_final_result.match.packed_secondary_subcall) ||
-              matcher.m_final_result.match.kind == ui_call_select ||
-              matcher.m_final_result.match.kind == ui_concept_select)) {
+         if (matcher.can_accept_enter(matches)) {
 
             p = matcher.m_echo_stuff;
             while (*p)
@@ -966,11 +957,11 @@ uims_reply_thing iofull::get_call_command()
       return uims_reply_thing(matchmatch.kind, (int) command_command_values[matchmatch.index]);
    }
    else {
-      call_conc_option_state save_stuff = matchmatch.call_conc_options;
       there_is_a_call = false;
       uims_reply_kind my_reply = matchmatch.kind;
-      bool retval = deposit_call_tree(&matchmatch, (parse_block *) 0, DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT);
-      matchmatch.call_conc_options = save_stuff;
+      bool retval = deposit_call_tree(
+         &matchmatch, (parse_block *) 0,
+         DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT);
       if (there_is_a_call) {
          parse_state.topcallflags1 = the_topcallflags;
          my_reply = ui_call_select;

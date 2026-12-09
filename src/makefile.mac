@@ -131,7 +131,7 @@ sdinit.cpp: mapcachefile.h sort.h
 
 mapcachefile.cpp: mapcachefile.h
 
-sdmatch_new.o: sdmatch_new.h
+sdmatch.o sdmatch_new.o sdtop.o: sdmatch_new.h
 
 $(SD_OBJS) $(SDX11_OBJ) $(SDTTY_OBJS): sd.h database.h
 

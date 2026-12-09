@@ -63,8 +63,8 @@ enum NewParserMenuKind {
 //   the end of `initialize()`), per-query 2D chart workspaces, and returned
 //   `modifier_block` arenas, with zero static/global mutable state inside
 //   `sdmatch_new.cpp`. Multiple `NewParser` objects -- including instances at
-//   different `dance_level`s populated from a loaded C4X/`all` session -- may
-//   coexist and run syntactic parses
+//   different `dance_level`s created via `make_session_new_parser_vocab(lvl)`
+//   from a loaded C4X/`all` session -- may coexist and run syntactic parses
 //   concurrently, and `~NewParser()` releases all memory cleanly.
 //
 // Remaining Caveats (When Legacy `Sd` Globals Are Left Unchanged):
@@ -185,6 +185,9 @@ private:
    struct Impl;
    Impl *m_impl;
 };
+
+extern SDLIB_API NewParserVocab make_session_new_parser_vocab(
+   dance_level level = calling_level);
 
 extern bool compare_modifier_trees(const modifier_block *a, const modifier_block *b);
 extern void snapshot_modifier_tree(

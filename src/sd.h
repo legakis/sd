@@ -5652,7 +5652,7 @@ class fraction_info {
                m_fetch_total = pp->call->the_defn.stuff.seq.howmanyparts-offset;
                m_highlimit = m_fetch_total;
                m_client_total = m_fetch_total;
-               m_end_point = m_fetch_total-1;
+               m_end_point = m_fetch_total - 1;
                get_fraction_info(corefracs,
                                  (pp->call->the_defn.callflags1 & CFLAG1_VISIBLE_FRACTION_MASK) /
                                  CFLAG1_VISIBLE_FRACTION_BIT,
@@ -5661,7 +5661,8 @@ class fraction_info {
                if (m_fetch_total <= 1)
                   m_instant_stop = -99;
 
-               if (!allow_halves && (m_do_half_of_last_part != 0 || m_do_last_half_of_first_part != 0))
+               if (!allow_halves &&
+                   (m_do_half_of_last_part != 0 || m_do_last_half_of_first_part != 0))
                   m_instant_stop = -99;
             }
          }
@@ -6555,7 +6556,14 @@ extern SDLIB_API uint64_t the_topcallflags;                         /* in SDTOP 
 
 /* In SDTOP */
 
-SDLIB_API bool deposit_call_tree(modifier_block *anythings, parse_block *save1, int key);
+SDLIB_API bool pop_second_call_parse_stack(bool set_prompt);
+
+SDLIB_API bool deposit_call_tree(
+   const modifier_block *anythings,
+   parse_block *save1,
+   int key,
+   bool *saw_call = nullptr,
+   bool *call_deposit_failed = nullptr);
 
 /* In SDGETOUT */
 SDLIB_API void create_resolve_menu_title(

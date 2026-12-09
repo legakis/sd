@@ -2158,6 +2158,22 @@ bool open_session(int argc, char **argv)
          else if (strcmp(&args[argno][1], "output_prefix") == 0) {
             if (argno+1 < nargs) outfile_prefix = args[argno+1];
          }
+         else if (strcmp(&args[argno][1], "parser") == 0) {
+            if (argno+1 >= nargs)
+               gg77->iob88.bad_argument(
+                  "This flag must be followed by legacy, new, or verify",
+                  args[argno], "");
+            else if (strcmp(args[argno+1], "legacy") == 0)
+               gg77->matcher_p->m_parser_mode = e_parser_legacy;
+            else if (strcmp(args[argno+1], "new") == 0)
+               gg77->matcher_p->m_parser_mode = e_parser_new;
+            else if (strcmp(args[argno+1], "verify") == 0)
+               gg77->matcher_p->m_parser_mode = e_parser_verify_both;
+            else
+               gg77->iob88.bad_argument(
+                  "Unknown parser mode", args[argno+1],
+                  "Known parser modes: legacy, new, or verify.");
+         }
          else if (strcmp(&args[argno][1], "sequence_num") == 0) {
             if (argno+1 < nargs) {
                if (sscanf(args[argno+1], "%d", &ui_options.sequence_num_override) != 1)

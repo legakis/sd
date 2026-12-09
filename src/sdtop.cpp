@@ -161,6 +161,7 @@ and the following external variables:
 #include <string.h>
 
 #include "sd.h"
+#include "sdmatch_new.h"
 
 
 // *** There are more globals proclaimed at line 235.
@@ -6968,8 +6969,48 @@ void finish_toplevelmove() THROW_DECL
 }
 
 
-// This stuff is duplicated in verify_call in sdmatch.c .
-bool deposit_call_tree(modifier_block *anythings, parse_block *save1, int key)
+bool pop_second_call_parse_stack(bool set_prompt)
+{
+   if (parse_state.parse_stack_index <= 0)
+      return false;
+
+   const parse_stack_item &frame =
+      parse_state.parse_stack[--parse_state.parse_stack_index];
+   parse_state.concept_write_ptr = frame.concept_write_save_ptr;
+   (*parse_state.concept_write_ptr)->subsidiary_root = nullptr;
+   parse_state.concept_write_base = &(*parse_state.concept_write_ptr)->subsidiary_root;
+   parse_state.concept_write_ptr = parse_state.concept_write_base;
+   *parse_state.concept_write_ptr = nullptr;
+   parse_state.call_list_to_use = call_list_any;
+
+   if (set_prompt) {
+      switch (frame.save_concept_kind) {
+      case concept_centers_and_ends:
+         parse_state.specialprompt = "ENTER CALL FOR OUTSIDES";
+         break;
+      case concept_on_your_own:
+         parse_state.specialprompt = "ENTER SECOND (CENTERS) CALL";
+         break;
+      default:
+         parse_state.specialprompt = "ENTER SECOND CALL";
+         break;
+      }
+   }
+
+   parse_state.topcallflags1 = 0;
+   return true;
+}
+
+
+// Unified modifier_block -> parse_block depositor shared by both UIs and
+// matcher_class::verify_call_tree().
+static bool deposit_call_tree_inner(
+   const modifier_block *anythings,
+   parse_block *save1,
+   int key,
+   bool is_verify,
+   bool *saw_call,
+   bool *call_deposit_failed)
 {
    // First, if we have already deposited a call, and we see more stuff, it must be
    // concepts or calls for an "anything" subcall.
@@ -6983,38 +7024,149 @@ bool deposit_call_tree(modifier_block *anythings, parse_block *save1, int key)
       save1->concept_ptr = &concept_marker_concept_mod;
       tt->concept_ptr = &concept_marker_concept_mod;
       tt->call = base_calls[(key == DFM1_CALL_MOD_MAND_SECONDARY/DFM1_CALL_MOD_BIT) ?
-                           base_call_null_second: base_call_null];
+                           base_call_null_second : base_call_null];
       tt->call_to_print = tt->call;
       tt->replacement_key = key;
       parse_state.concept_write_ptr = &tt->subsidiary_root;
    }
 
-   save1 = (parse_block *) 0;
-   gg77->matcher_p->m_final_result.match.call_conc_options = anythings->call_conc_options;
+   save1 = nullptr;
+   if (is_verify)
+      verify_options = anythings->call_conc_options;
+   else if (gg77 && gg77->matcher_p) {
+      gg77->matcher_p->m_final_result.valid = true;
+      gg77->matcher_p->m_final_result.match.call_conc_options =
+         anythings->call_conc_options;
+   }
 
    if (anythings->kind == ui_call_select) {
-      if (deposit_call(anythings->call_ptr, &anythings->call_conc_options)) return true;
+      if (deposit_call(anythings->call_ptr, &anythings->call_conc_options)) {
+         if (call_deposit_failed) *call_deposit_failed = true;
+         return true;
+      }
       save1 = *parse_state.concept_write_ptr;
-      if (!there_is_a_call) the_topcallflags = parse_state.topcallflags1;
-      there_is_a_call = true;
+      if (!is_verify) {
+         if (!there_is_a_call) the_topcallflags = parse_state.topcallflags1;
+         there_is_a_call = true;
+      }
+      if (saw_call) *saw_call = true;
    }
    else if (anythings->kind == ui_concept_select) {
       if (deposit_concept(anythings->concept_ptr)) return true;
+
+      if ((concept_table[anythings->concept_ptr->kind].concept_prop &
+           CONCPROP__SECOND_CALL) &&
+          anythings->packed_secondary_subcall) {
+         int expected_stack_idx = parse_state.parse_stack_index;
+         if (!anythings->packed_next_conc_or_subcall) return true;
+
+         // Deposit Call 1 into conc_block->next.
+         if (deposit_call_tree_inner(anythings->packed_next_conc_or_subcall,
+                                     nullptr,
+                                     DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT,
+                                     is_verify, saw_call, call_deposit_failed))
+            return true;
+
+         // Pop the parse_stack entry pushed by deposit_concept() above and
+         // redirect to subsidiary_root for Call 2.
+         if (parse_state.parse_stack_index != expected_stack_idx ||
+             !pop_second_call_parse_stack(!is_verify))
+            return true;
+
+         bool call1_had_call = there_is_a_call;
+         if (!is_verify)
+            there_is_a_call = false;
+
+         // Deposit Call 2 into conc_block->subsidiary_root.
+         if (deposit_call_tree_inner(anythings->packed_secondary_subcall,
+                                     nullptr,
+                                     DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT,
+                                     is_verify, saw_call, call_deposit_failed))
+            return true;
+
+         if (!is_verify && call1_had_call)
+            there_is_a_call = true;
+
+         return false;
+      }
    }
    else return true;   // Huh?
 
    if (anythings->packed_next_conc_or_subcall) {
-      if (deposit_call_tree(anythings->packed_next_conc_or_subcall, save1,
-                            DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT))
+      if (deposit_call_tree_inner(anythings->packed_next_conc_or_subcall, save1,
+                                  DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT,
+                                  is_verify, saw_call, call_deposit_failed))
          return true;
    }
 
    if (anythings->packed_secondary_subcall) {
-      if (deposit_call_tree(anythings->packed_secondary_subcall, save1,
-                            DFM1_CALL_MOD_MAND_SECONDARY/DFM1_CALL_MOD_BIT))
+      if (deposit_call_tree_inner(anythings->packed_secondary_subcall, save1,
+                                  DFM1_CALL_MOD_MAND_SECONDARY/DFM1_CALL_MOD_BIT,
+                                  is_verify, saw_call, call_deposit_failed))
          return true;
    }
 
+   return false;
+}
+
+
+bool deposit_call_tree(
+   const modifier_block *anythings,
+   parse_block *save1,
+   int key,
+   bool *saw_call,
+   bool *call_deposit_failed)
+{
+   if (!anythings) return true;
+
+   bool is_verify = (interactivity == interactivity_verify);
+   if (is_verify) {
+      return deposit_call_tree_inner(anythings, save1, key, true,
+                                     saw_call, call_deposit_failed);
+   }
+
+   std::vector<modifier_block> snapshot;
+   snapshot_modifier_tree(anythings, snapshot);
+
+   struct ScopedMatcherResultGuard {
+      matcher_class *matcher;
+      bool saved_valid;
+      call_conc_option_state saved_opts;
+
+      explicit ScopedMatcherResultGuard(matcher_class *m) :
+         matcher(m),
+         saved_valid(m ? m->m_final_result.valid : false)
+      {
+         if (matcher) saved_opts = matcher->m_final_result.match.call_conc_options;
+      }
+
+      ~ScopedMatcherResultGuard()
+      {
+         if (matcher) {
+            matcher->m_final_result.valid = saved_valid;
+            matcher->m_final_result.match.call_conc_options = saved_opts;
+         }
+      }
+   };
+
+   ScopedMatcherResultGuard guard(gg77 ? gg77->matcher_p : nullptr);
+   parse_state_type saved_ps = parse_state;
+   parse_block *saved_write_val =
+      parse_state.concept_write_ptr ? *parse_state.concept_write_ptr : nullptr;
+   parse_block *saved_mark = parse_block::get_parse_block_mark();
+   bool saved_there_is_a_call = there_is_a_call;
+   uint64_t saved_topcallflags = the_topcallflags;
+
+   if (deposit_call_tree_inner(snapshot.data(), save1, key, false,
+                               saw_call, call_deposit_failed)) {
+      parse_state = saved_ps;
+      if (parse_state.concept_write_ptr)
+         *parse_state.concept_write_ptr = saved_write_val;
+      release_parse_blocks_to_mark(saved_mark);
+      there_is_a_call = saved_there_is_a_call;
+      the_topcallflags = saved_topcallflags;
+      return true;
+   }
    return false;
 }
 

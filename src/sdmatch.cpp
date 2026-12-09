@@ -30,16 +30,49 @@
 
 #include <string.h> /* for strcpy */
 #include <stdio.h>  /* for sprintf */
+#include <stdlib.h> /* for exit */
 #include <ctype.h>  /* for tolower */
 
 // The definition of "matcher_class" is in sdmatch.h, called from sd.h.
 
 #include "sd.h"
+#include "sdmatch_new.h"
+
+namespace {
+
+constexpr bool menu_kind_eq(int a, int b) { return a == b; }
+
+static_assert(
+   menu_kind_eq(e_np_startup_commands, matcher_class::e_match_startup_commands),
+   "NewParserMenuKind startup mismatch");
+static_assert(
+   menu_kind_eq(e_np_resolve_commands, matcher_class::e_match_resolve_commands),
+   "NewParserMenuKind resolve mismatch");
+static_assert(
+   menu_kind_eq(e_np_selectors, matcher_class::e_match_selectors),
+   "NewParserMenuKind selectors mismatch");
+static_assert(
+   menu_kind_eq(e_np_directions, matcher_class::e_match_directions),
+   "NewParserMenuKind directions mismatch");
+static_assert(
+   menu_kind_eq(e_np_taggers, matcher_class::e_match_taggers),
+   "NewParserMenuKind taggers mismatch");
+static_assert(
+   menu_kind_eq(e_np_circcer, matcher_class::e_match_circcer),
+   "NewParserMenuKind circcer mismatch");
+static_assert(
+   menu_kind_eq(e_np_number, matcher_class::e_match_number),
+   "NewParserMenuKind number mismatch");
+
+}  // namespace
 
 
 // Constructor.
 matcher_class::matcher_class() : s_modifier_active_list((modifier_block *) 0),
                                  s_modifier_inactive_list((modifier_block *) 0),
+                                 m_legacy_initialized(false),
+                                 m_parser_mode(e_parser_legacy),
+                                 m_new_parser(nullptr),
                                  m_abbrev_table_normal((abbrev_block *) 0),
                                  m_abbrev_table_start((abbrev_block *) 0),
                                  m_abbrev_table_resolve((abbrev_block *) 0)
@@ -68,6 +101,9 @@ matcher_class::matcher_class() : s_modifier_active_list((modifier_block *) 0),
 // Destructor.
 matcher_class::~matcher_class()
 {
+   delete m_new_parser;
+   m_new_parser = nullptr;
+
    delete [] call_hashers;
    delete [] conc_hashers;
    delete [] conclvl_hashers;
@@ -128,17 +164,14 @@ void matcher_class::initialize_for_parse(int which_commands, bool show, bool onl
    m_call_menu = which_commands;
 
    m_echo_stuff[0] = 0;   // Needed if no matches or user input is empty.
+   m_full_extension[0] = 0;
+   m_extended_bracket_depth = 0;
+   m_user_input_size = ::strlen(m_user_input);
    m_yielding_matches = 0;
    m_final_result.valid = false;
    m_final_result.exact = false;
+   m_final_result.indent = false;
    m_space_ok = false;
-
-   /* ****  Also need to consider initializing these?
-      int m_extended_bracket_depth;
-      char m_user_input[INPUT_TEXTLINE_SIZE+1];     // the current user input
-      char m_full_extension[INPUT_TEXTLINE_SIZE+1]; // the extension for the current pattern
-      int m_user_input_size;                        // This is always equal to strlen(m_user_input).
-   */
 }
 
 
@@ -651,21 +684,21 @@ void matcher_class::do_accelerator_spec(Cstring inputline, bool is_accelerator)
 
 
 
-/* Call MATCHER_INITIALIZE first.
-   This function sets up the concept list.  The concepts are found
-   in the external array concept_descriptor_table.  For each
-   i, the field concept_descriptor_table[i].name has the text that we
-   should display for the user.
-*/
-void matcher_initialize()
+void matcher_class::ensure_legacy_matcher_initialized()
 {
-   int i, j;
-   int concept_number;
-   const concept_descriptor *p;
+   if (m_legacy_initialized) return;
 
-   // Clear selector buckets to allow safe reinitialization.
+   int i, j;
+
+   // Clear buckets to allow safe reinitialization.
    for (j = 0; j < 256; j++)
-      gg77->matcher_p->selector_buckets[j].the_list_size = 0;
+      selector_buckets[j].the_list_size = 0;
+
+   for (j = 0; j < NUM_NAME_HASH_BUCKETS+2; j++) {
+      call_hashers[j].the_list_size = 0;
+      conc_hashers[j].the_list_size = 0;
+      conclvl_hashers[j].the_list_size = 0;
+   }
 
    // Pre-index selectors by first character for fast matching in match_wildcard.
    // Bucket 0 holds all selectors (for when user input is empty), and selectors
@@ -673,29 +706,13 @@ void matcher_initialize()
    for (i=1; i<selector_INVISIBLE_START; i++) {
       if (selector_list[i].name[0] == '@') {
          for (j=0; j<256; j++)
-            gg77->matcher_p->selector_buckets[j].add_one(i);
+            selector_buckets[j].add_one(i);
       }
       else {
          unsigned char c = tolower((unsigned char) selector_list[i].name[0]);
-         gg77->matcher_p->selector_buckets[c].add_one(i);
-         gg77->matcher_p->selector_buckets[0].add_one(i);
+         selector_buckets[c].add_one(i);
+         selector_buckets[0].add_one(i);
       }
-   }
-
-   // Decide whether we allow the "diagnose" concept, by deciding
-   // when we will stop the concept list scan.
-   concept_kind end_marker = (ui_options.diagnostic_mode) ?
-      constant_with_marker_end_of_list :
-      constant_with_concept_diagnose;
-
-   // Create the concept lists, both universal and level-restricted.
-
-   for (concept_number=0 ; ; concept_number++) {
-      p = access_concept_descriptor_table(concept_number);
-      if (get_concept_kind(p) == end_marker) break;
-      gg77->matcher_p->m_concept_list.add_one(concept_number);
-      if (get_concept_level(p) <= calling_level)
-         gg77->matcher_p->m_level_concept_list.add_one(concept_number);
    }
 
    // Initialize the hash buckets for selectors, concepts, and calls.
@@ -848,8 +865,8 @@ void matcher_initialize()
 
    // Now do the concepts from the full concept list.
 
-   for (i=0; i<gg77->matcher_p->m_concept_list.the_list_size; i++) {
-      int the_item = gg77->matcher_p->m_concept_list.the_list[i];
+   for (i=0; i<m_concept_list.the_list_size; i++) {
+      int the_item = m_concept_list.the_list[i];
       Cstring name = get_concept_name(access_concept_descriptor_table(the_item));
 
       if (name[0] == '@' && (name[1] == '6' || name[1] == 'k' || name[1] == 'K' || name[1] == 'V')) {
@@ -858,27 +875,27 @@ void matcher_initialize()
 
          for (j=0 ; j<selector_hasher.the_list_size ; j++) {
             bucket = selector_hasher.the_list[j];
-            gg77->matcher_p->conc_hashers[bucket].add_one(the_item);
+            conc_hashers[bucket].add_one(the_item);
          }
          continue;
       }
 
       if (get_hash(name, &bucket)) {
-         gg77->matcher_p->conc_hashers[bucket].add_one(the_item);
+         conc_hashers[bucket].add_one(the_item);
          continue;
       }
 
       // If we get here, this concept needs to be put into the extra bucket at the end,
       // and also into EVERY OTHER BUCKET!!!!
       for (bucket=0 ; bucket < matcher_class::NUM_NAME_HASH_BUCKETS+1 ; bucket++) {
-         gg77->matcher_p->conc_hashers[bucket].add_one(the_item);
+         conc_hashers[bucket].add_one(the_item);
       }
    }
 
    // Now do the "level concepts".
 
-   for (i=0; i<gg77->matcher_p->m_level_concept_list.the_list_size; i++) {
-      int the_item = gg77->matcher_p->m_level_concept_list.the_list[i];
+   for (i=0; i<m_level_concept_list.the_list_size; i++) {
+      int the_item = m_level_concept_list.the_list[i];
       Cstring name = get_concept_name(access_concept_descriptor_table(the_item));
 
       if (name[0] == '@' && (name[1] == '6' || name[1] == 'k' || name[1] == 'K' || name[1] == 'V')) {
@@ -887,21 +904,65 @@ void matcher_initialize()
 
          for (j=0 ; j<selector_hasher.the_list_size ; j++) {
             bucket = selector_hasher.the_list[j];
-            gg77->matcher_p->conclvl_hashers[bucket].add_one(the_item);
+            conclvl_hashers[bucket].add_one(the_item);
          }
          continue;
       }
       else if (get_hash(name, &bucket)) {
-         gg77->matcher_p->conclvl_hashers[bucket].add_one(the_item);
+         conclvl_hashers[bucket].add_one(the_item);
          continue;
       }
 
       // If we get here, this concept needs to be put into the extra bucket at the end,
       // and also into EVERY OTHER BUCKET!!!!
       for (bucket=0 ; bucket < matcher_class::NUM_NAME_HASH_BUCKETS+1 ; bucket++) {
-         gg77->matcher_p->conclvl_hashers[bucket].add_one(the_item);
+         conclvl_hashers[bucket].add_one(the_item);
       }
    }
+
+   m_legacy_initialized = true;
+}
+
+
+/* Call MATCHER_INITIALIZE first.
+   This function sets up the concept list.  The concepts are found
+   in the external array concept_descriptor_table.  For each
+   i, the field concept_descriptor_table[i].name has the text that we
+   should display for the user.
+*/
+void matcher_initialize()
+{
+   int concept_number;
+   const concept_descriptor *p;
+
+   gg77->matcher_p->m_concept_list.the_list_size = 0;
+   gg77->matcher_p->m_level_concept_list.the_list_size = 0;
+   gg77->matcher_p->m_legacy_initialized = false;
+   if (gg77->matcher_p->m_new_parser) {
+      gg77->matcher_p->m_new_parser->reset();
+   }
+
+   // Decide whether we allow the "diagnose" concept, by deciding
+   // when we will stop the concept list scan.
+   concept_kind end_marker = (ui_options.diagnostic_mode) ?
+      constant_with_marker_end_of_list :
+      constant_with_concept_diagnose;
+
+   // Create the concept lists, both universal and level-restricted.
+
+   for (concept_number=0 ; ; concept_number++) {
+      p = access_concept_descriptor_table(concept_number);
+      if (get_concept_kind(p) == end_marker) break;
+      gg77->matcher_p->m_concept_list.add_one(concept_number);
+      if (get_concept_level(p) <= calling_level)
+         gg77->matcher_p->m_level_concept_list.add_one(concept_number);
+   }
+
+   if (gg77->matcher_p->m_parser_mode != e_parser_new)
+      gg77->matcher_p->ensure_legacy_matcher_initialized();
+
+   if (gg77->matcher_p->m_parser_mode != e_parser_legacy)
+      gg77->matcher_p->ensure_new_matcher_initialized();
 }
 
 
@@ -911,30 +972,30 @@ void matcher_initialize()
 
 
 
-/* These variables are actually local to verify_call, but they are
-   expected to be preserved across the throw, so they must be static. */
-static parse_block *parse_mark;
-static call_list_kind savecl;
-
 /*
- * Return TRUE if the specified call appears to be legal in the
+ * Return TRUE if the specified call tree appears to be legal in the
  * current context.
  */
 
-bool matcher_class::verify_call()
+bool matcher_class::verify_call_tree(const modifier_block *tree)
 {
-   // If we are not verifying, we return TRUE immediately,
-   // thereby causing the item to be listed.
-   if (!m_verify) return true;
+   if (!tree || interactivity == interactivity_database_init ||
+       !configuration::history || history_allocation < 3)
+      return true;
+
+   if ((tree->kind != ui_call_select && tree->kind != ui_concept_select) ||
+       !parse_state.concept_write_ptr)
+      return true;
 
    bool resultval = true;
+   interactivity_state saved_interactivity = interactivity;
    interactivity = interactivity_verify;   // So deposit_call doesn't ask user for info.
    warning_info saved_warnings = config_save_warnings();
    int old_history_ptr = config_history_ptr;
 
-   parse_mark = parse_block::get_parse_block_mark();
+   parse_block *parse_mark = parse_block::get_parse_block_mark();
    save_parse_state();
-   savecl = parse_state.call_list_to_use;
+   call_list_kind savecl = parse_state.call_list_to_use;
 
    start_sel_dir_num_iterator();
 
@@ -952,69 +1013,36 @@ bool matcher_class::verify_call()
 
    try {
       bool theres_a_call_in_here = false;
-      parse_block *save1 = (parse_block *) 0;
-      modifier_block *anythings = &m_final_result.match;
+      bool call_deposit_failed = false;
 
       restore_parse_state();
 
-      /* This stuff is duplicated in uims_get_call_command in sdui-tty.c . */
-
-      while (anythings) {
-         call_conc_option_state save_stuff = m_final_result.match.call_conc_options;
-
-         // First, if we have already deposited a call, and we see more stuff, it must be
-         // concepts or calls for an "anything" subcall.
-
-         if (save1) {
-            parse_block *tt = parse_block::get_parse_block();
-            save1->set_parse_block_concept(&concept_marker_concept_mod);
-            save1->set_parse_block_next(tt);
-            tt->set_parse_block_concept(&concept_marker_concept_mod);
-            tt->set_parse_block_call(access_base_calls(base_call_null));
-            tt->set_parse_block_call_to_print(access_base_calls(base_call_null));
-            tt->set_parse_block_replacement_key(DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT);
-            parse_state.concept_write_ptr = tt->get_parse_block_subsidiary_root_addr();
-            save1 = (parse_block *) 0;
+      if (deposit_call_tree(tree, nullptr,
+                            DFM1_CALL_MOD_MAND_ANYCALL/DFM1_CALL_MOD_BIT,
+                            &theres_a_call_in_here, &call_deposit_failed)) {
+         if (call_deposit_failed) {
+            // The problem may be just that the current number is
+            // inconsistent with the call's "odd number only" requirement.
+            number_used = true;
+            if (iterate_over_sel_dir_num(verify_used_selector,
+                                         verify_used_direction,
+                                         verify_used_number))
+               goto try_another_selector;
          }
 
-         m_final_result.match.call_conc_options = anythings->call_conc_options;
-
-         if (anythings->kind == ui_call_select) {
-            verify_options = anythings->call_conc_options;
-            if (deposit_call(anythings->call_ptr, &anythings->call_conc_options)) {
-               // The problem may be just that the current number is
-               // inconsistent with the call's "odd number only" requirement.
-               number_used = true;
-               if (iterate_over_sel_dir_num(verify_used_selector,
-                                            verify_used_direction,
-                                            verify_used_number))
-                  goto try_another_selector;
-
-               goto failed;
-            }
-            save1 = *parse_state.concept_write_ptr;
-            theres_a_call_in_here = true;
-         }
-         else if (anythings->kind == ui_concept_select) {
-            verify_options = anythings->call_conc_options;
-            if (deposit_concept(anythings->concept_ptr)) goto failed;
-         }
-         else break;   /* Huh? */
-
-         m_final_result.match.call_conc_options = save_stuff;
-         anythings = anythings->packed_next_conc_or_subcall;
+         goto failed;
       }
 
       parse_state.call_list_to_use = savecl;         /* deposit_concept screwed it up */
 
-         /* If we didn't see a call, the user is just verifying
-            a string of concepts. Accept it. */
+      /* If we didn't see a call, the user is just verifying
+         a string of concepts. Accept it. */
 
       if (!theres_a_call_in_here) goto accept;
 
-      /* If the parse stack is nenempty, a subsidiary call is needed and hasn't been filled in.
-            Therefore, the parse tree is incomplete.  We can print such parse trees, but we
-            can't execute them.  So we just assume the call works. */
+      /* If the parse stack is nonempty, a subsidiary call is needed and hasn't been
+         filled in.  Therefore, the parse tree is incomplete.  We can print such
+         parse trees, but we can't execute them.  So we just assume the call works. */
 
       if (parse_state.parse_stack_index != 0) goto accept;
 
@@ -1047,12 +1075,77 @@ bool matcher_class::verify_call()
 
    config_history_ptr = old_history_ptr;
    config_restore_warnings(saved_warnings);
-   interactivity = interactivity_normal;
+   interactivity = saved_interactivity;
 
    return resultval;
 }
 
 
+bool matcher_class::verify_call()
+{
+   // If we are not verifying, we return TRUE immediately,
+   // thereby causing the item to be listed.
+   if (!m_verify) return true;
+   return verify_call_tree(&m_final_result.match);
+}
+
+
+static bool modifier_subcalls_complete(const modifier_block *mb, bool in_subcall)
+{
+   while (mb) {
+      if (mb->kind == ui_call_select) {
+         return (!mb->packed_next_conc_or_subcall ||
+                 modifier_subcalls_complete(mb->packed_next_conc_or_subcall, true)) &&
+                (!mb->packed_secondary_subcall ||
+                 modifier_subcalls_complete(mb->packed_secondary_subcall, true));
+      }
+      if (mb->kind != ui_concept_select)
+         return !in_subcall &&
+                !mb->packed_next_conc_or_subcall &&
+                !mb->packed_secondary_subcall;
+
+      bool is_second_call =
+         mb->concept_ptr &&
+         (concept_table[mb->concept_ptr->kind].concept_prop &
+          CONCPROP__SECOND_CALL) != 0;
+      if (is_second_call) {
+         if (mb->packed_secondary_subcall) {
+            return mb->packed_next_conc_or_subcall &&
+                   modifier_subcalls_complete(mb->packed_next_conc_or_subcall, true) &&
+                   modifier_subcalls_complete(mb->packed_secondary_subcall, true);
+         }
+         return !in_subcall && !mb->packed_next_conc_or_subcall;
+      }
+
+      if (mb->packed_secondary_subcall)
+         return false;
+
+      mb = mb->packed_next_conc_or_subcall;
+   }
+
+   return !in_subcall;
+}
+
+
+bool matcher_class::subcalls_are_complete() const
+{
+   return modifier_subcalls_complete(&m_final_result.match, false);
+}
+
+
+bool matcher_class::can_accept_enter(int matches) const
+{
+   if (matches <= 0 || !m_final_result.valid)
+      return false;
+
+   if (!(matches == 1 || matches - m_yielding_matches == 1 || m_final_result.exact))
+      return false;
+
+   if (!subcalls_are_complete())
+      return false;
+
+   return true;
+}
 
 
 /*
@@ -2463,13 +2556,14 @@ void matcher_class::search_menu(uims_reply_kind kind)
  *
  */
 
-int matcher_class::match_user_input(
+int matcher_class::match_user_input_legacy(
    int which_commands,
    bool show,
    bool show_verify,
    bool only_want_extension,
    bool can_cache_completed)
 {
+   if (!m_legacy_initialized) ensure_legacy_matcher_initialized();
    initialize_for_parse(which_commands, show, only_want_extension, can_cache_completed);
 
    m_active_result.valid = false;
@@ -2492,4 +2586,230 @@ int matcher_class::match_user_input(
       search_menu(ui_special_concept);
 
    return m_match_count;
+}
+
+
+int matcher_class::match_user_input_verify(
+   int which_commands,
+   bool show,
+   bool show_verify,
+   bool only_want_extension,
+   bool can_cache_completed)
+{
+   if (show) {
+      return match_user_input_legacy(
+         which_commands, show, show_verify,
+         only_want_extension, can_cache_completed);
+   }
+
+   int leg_matches = match_user_input_legacy(
+      which_commands, false, false,
+      only_want_extension, can_cache_completed);
+   bool leg_accepts = can_accept_enter(leg_matches);
+   bool leg_exact = m_final_result.exact;
+   bool leg_space_ok = m_space_ok;
+   char leg_echo[INPUT_TEXTLINE_SIZE+1];
+   ::strcpy(leg_echo, m_echo_stuff);
+   std::vector<modifier_block> leg_snapshot;
+   if (leg_accepts && !can_cache_completed)
+      snapshot_modifier_tree(&m_final_result.match, leg_snapshot);
+
+   int new_matches = match_user_input_new(
+      which_commands, false, false,
+      only_want_extension, can_cache_completed);
+
+   if (!can_cache_completed && leg_accepts && !leg_snapshot.empty()) {
+      bool echo_mismatch =
+         (!leg_exact || !m_final_result.exact || leg_echo[0] != '\0') &&
+         ::strcmp(leg_echo, m_echo_stuff) != 0;
+      if (!can_accept_enter(new_matches) ||
+          !compare_modifier_trees(leg_snapshot.data(), &m_final_result.match) ||
+          echo_mismatch) {
+         fprintf(
+            stderr,
+            "Parser verify mismatch on \"%s\" "
+            "(menu=%d, leg=%d, new=%d, leg_echo=\"%s\", new_echo=\"%s\")\n",
+            m_user_input, which_commands, leg_matches, new_matches,
+            leg_echo, m_echo_stuff);
+         gg77->iob88.fatal_error_exit(
+            1, "Parser AST verification mismatch", m_user_input);
+      }
+   }
+   else if (can_cache_completed && leg_matches > 0) {
+      bool echo_bad =
+         (leg_echo[0] != '\0' && ::strcmp(leg_echo, m_echo_stuff) != 0);
+      bool space_bad =
+         (leg_matches > 1 && leg_space_ok && !(new_matches > 1 && m_space_ok));
+      if (new_matches == 0 || echo_bad || space_bad) {
+         fprintf(
+            stderr,
+            "Parser completion mismatch on \"%s\" "
+            "(menu=%d, leg=%d, leg_echo=\"%s\", leg_space=%d, "
+            "new=%d, new_echo=\"%s\", new_space=%d)\n",
+            m_user_input, which_commands, leg_matches, leg_echo,
+            leg_space_ok, new_matches, m_echo_stuff, m_space_ok);
+         gg77->iob88.fatal_error_exit(
+            1, "Parser completion verification mismatch", m_user_input);
+      }
+   }
+   return new_matches;
+}
+
+
+int matcher_class::match_user_input(
+   int which_commands,
+   bool show,
+   bool show_verify,
+   bool only_want_extension,
+   bool can_cache_completed)
+{
+   switch (m_parser_mode) {
+   case e_parser_new:
+      return match_user_input_new(
+         which_commands, show, show_verify,
+         only_want_extension, can_cache_completed);
+   case e_parser_verify_both:
+      return match_user_input_verify(
+         which_commands, show, show_verify,
+         only_want_extension, can_cache_completed);
+   case e_parser_legacy:
+   default:
+      return match_user_input_legacy(
+         which_commands, show, show_verify,
+         only_want_extension, can_cache_completed);
+   }
+}
+
+
+namespace {
+
+[[noreturn]] void session_new_parser_fatal(const char *msg)
+{
+   gg77->iob88.fatal_error_exit(2, msg);
+   exit(2);
+}
+
+struct SessionNewParserCallbacks : public NewParserCallbacks {
+   matcher_class &matcher;
+
+   explicit SessionNewParserCallbacks(matcher_class &m) : matcher(m) {}
+
+   bool on_show_candidate(
+      const match_result &cand_result,
+      const char *full_extension,
+      int match_count_so_far,
+      int exact_count_so_far) override
+   {
+      if (matcher.m_showing_has_stopped) return false;
+      matcher.m_final_result = cand_result;
+      int elen = ::strlen(full_extension);
+      if (elen > INPUT_TEXTLINE_SIZE) {
+         elen = INPUT_TEXTLINE_SIZE;
+      }
+      ::memcpy(matcher.m_full_extension, full_extension, elen);
+      matcher.m_full_extension[elen] = '\0';
+      matcher.m_match_count = match_count_so_far;
+      matcher.m_exact_count = exact_count_so_far;
+
+      bool saved_verify = matcher.m_verify;
+      if (matcher.m_final_result.match.kind == ui_command_select) {
+         matcher.m_verify = false;
+      }
+      if (matcher.verify_call()) gg77->iob88.show_match();
+      matcher.m_verify = saved_verify;
+      return !matcher.m_showing_has_stopped;
+   }
+};
+
+}  // namespace
+
+
+NewParserVocab make_session_new_parser_vocab(dance_level level)
+{
+   NewParserVocab v;
+   v.target_level = level;
+   v.no_c3x = ui_options.no_c3x;
+   v.diagnostic_mode = ui_options.diagnostic_mode;
+
+   v.main_call_lists = main_call_lists;
+   v.number_of_calls = number_of_calls;
+   v.tagger_calls = tagger_calls;
+   v.number_of_taggers = number_of_taggers;
+   v.circcer_calls = circcer_calls;
+   v.number_of_circcers = number_of_circcers;
+
+   v.concept_descriptors = concept_descriptor_table;
+   v.useful_concept_indices = useful_concept_indices;
+
+   v.selector_list = selector_list;
+   v.selector_menu_list = selector_menu_list;
+   v.direction_names = direction_names;
+   v.cardinals = cardinals;
+   v.ordinals = ordinals;
+
+   v.startup_commands = startup_commands;
+   v.num_startup_commands = num_startup_commands;
+   v.resolve_command_strings = resolve_command_strings;
+   v.number_of_resolve_commands = number_of_resolve_commands;
+   v.command_commands = command_commands;
+   v.num_command_commands = num_command_commands;
+
+   v.fatal_error_fn = session_new_parser_fatal;
+   return v;
+}
+
+
+void matcher_class::ensure_new_matcher_initialized()
+{
+   if (!m_new_parser) m_new_parser = new NewParser();
+   if (!m_new_parser->is_initialized() ||
+       m_new_parser->target_level() != calling_level) {
+      m_new_parser->initialize(make_session_new_parser_vocab(calling_level));
+   }
+}
+
+
+int matcher_class::match_user_input_new(
+   int which_commands,
+   bool show,
+   bool show_verify,
+   bool only_want_extension,
+   bool can_cache_completed)
+{
+   ensure_new_matcher_initialized();
+
+   initialize_for_parse(
+      which_commands, show, only_want_extension, can_cache_completed);
+   m_verify = show_verify;
+   m_lowest_yield_depth = 9999;
+
+   if (m_call_menu >= 0) {
+      parse_state.call_list_to_use = static_cast<call_list_kind>(m_call_menu);
+   }
+
+   NewParserQuery query;
+   query.user_input = m_user_input;
+   query.which_commands = which_commands;
+   query.showing = show;
+   query.only_extension = only_want_extension;
+   query.can_cache_completed = can_cache_completed;
+   query.allowing_all_concepts = allowing_all_concepts;
+   query.max_direction_kind = last_direction_kind;
+
+   NewParserOutput out;
+   SessionNewParserCallbacks cb(*this);
+   int n = m_new_parser->match(query, out, &cb);
+
+   m_user_bracket_depth = out.user_bracket_depth;
+   if (!show) {
+      m_match_count = out.match_count;
+      m_exact_count = out.exact_count;
+      m_yielding_matches = out.yielding_matches;
+      m_lowest_yield_depth = out.lowest_yield_depth;
+      m_extended_bracket_depth = out.extended_bracket_depth;
+      m_space_ok = out.space_ok;
+      ::memcpy(m_echo_stuff, out.echo_stuff, sizeof(m_echo_stuff));
+      m_final_result = out.final_result;
+   }
+   return n;
 }

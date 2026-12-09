@@ -72,7 +72,7 @@ dbcomp.o: database.h
 
 $(SD_OBJS) $(SDTTY_OBJS): sd.h database.h
 
-sdmatch_new.o: sdmatch_new.h
+sdmatch.o sdmatch_new.o sdtop.o: sdmatch_new.h
 
 RM = del
 

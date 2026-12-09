@@ -37,6 +37,14 @@
 //    ===================================================================
 
 
+enum parser_mode_kind {
+   e_parser_legacy,
+   e_parser_new,
+   e_parser_verify_both
+};
+
+class SDLIB_API NewParser;
+
 // This class is a singleton object.  It gets "cleaned", but not reconstructed, for every parse,
 // by initialize_for_parse, except for s_modifier_active_list and s_modifier_inactive_list,
 // which get initialized just once and get manipulated through the life of the program.
@@ -63,6 +71,8 @@ public:
    };
 
    void initialize_for_parse(int which_commands, bool show, bool only_want_extension, bool can_cache_completed = false);
+   void ensure_legacy_matcher_initialized();
+   void ensure_new_matcher_initialized();
 
    void copy_sublist(const match_result *outbar, modifier_block *tails);
 
@@ -77,6 +87,9 @@ public:
    void do_accelerator_spec(Cstring inputline, bool is_accelerator);
 
    bool verify_call();
+   bool verify_call_tree(const modifier_block *tree);
+   bool subcalls_are_complete() const;
+   bool can_accept_enter(int matches) const;
 
    void record_a_match();
 
@@ -101,6 +114,27 @@ public:
    void search_menu(uims_reply_kind kind);
 
    int match_user_input(
+      int which_commands,
+      bool show,
+      bool show_verify,
+      bool only_want_extension,
+      bool can_cache_completed = false);
+
+   int match_user_input_legacy(
+      int which_commands,
+      bool show,
+      bool show_verify,
+      bool only_want_extension,
+      bool can_cache_completed = false);
+
+   int match_user_input_new(
+      int which_commands,
+      bool show,
+      bool show_verify,
+      bool only_want_extension,
+      bool can_cache_completed = false);
+
+   int match_user_input_verify(
       int which_commands,
       bool show,
       bool show_verify,
@@ -141,6 +175,9 @@ public:
    int m_extended_bracket_depth;
    bool m_space_ok;
    int m_yielding_matches;
+   bool m_legacy_initialized;
+   parser_mode_kind m_parser_mode;
+   NewParser *m_new_parser;
    char m_user_input[INPUT_TEXTLINE_SIZE+1];     // the current user input
    char m_full_extension[INPUT_TEXTLINE_SIZE+1]; // the extension for the current pattern
    char m_echo_stuff[INPUT_TEXTLINE_SIZE+1];     // the maximal common extension
