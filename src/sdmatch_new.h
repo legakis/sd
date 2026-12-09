@@ -98,6 +98,7 @@ struct NewParserVocab {
    uint32_t number_of_circcers;
 
    const concept_descriptor *concept_descriptors;
+   const concept_table_item *concept_kinds;
    const int *useful_concept_indices;
 
    const selector_item *selector_list;
@@ -125,6 +126,7 @@ struct NewParserQuery {
    bool can_cache_completed;
    bool for_space;
    bool allowing_all_concepts;
+   bool two_couple_calling;
    int max_direction_kind;
 
    NewParserQuery() :
@@ -135,6 +137,7 @@ struct NewParserQuery {
       can_cache_completed(false),
       for_space(false),
       allowing_all_concepts(false),
+      two_couple_calling(false),
       max_direction_kind(0)
    {}
 };

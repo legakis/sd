@@ -439,9 +439,82 @@ struct PrefixTrie {
    {
       return pools->node_pool[root_node + idx];
    }
+   bool empty() const
+   {
+      return !pools || node(0).all_sum(*pools).total_count() == 0;
+   }
    const CompiledItem &item(uint32_t idx) const
    {
       return pools->item_pool[items_base + idx];
+   }
+};
+
+enum TwoCallConnKind : uint8_t {
+   TCC_LITERALS = 0,
+   TCC_WHILE_THE_OPP,
+   TCC_GROUP_USE,
+   TCC_GROUP_DELAY,
+   TCC_GROUP_INTERRUPT
+};
+
+struct ConnLiteralAlt {
+   const char *text;
+   bool is_silent;
+};
+
+struct TwoCallSpec {
+   const concept_descriptor *concept_ptr;
+   RankKey conc_rank_key;
+   uint8_t base_yield;
+   TwoCallConnKind conn_kind;
+   bool concentric;
+   bool has_fixed_sel1;
+   selector_kind fixed_sel1;
+   bool is_committed_prefix;
+   std::vector<ConnLiteralAlt> lit_alts;
+
+   void clear()
+   {
+      concept_ptr = nullptr;
+      conc_rank_key = RankKey();
+      base_yield = 1;
+      conn_kind = TCC_LITERALS;
+      concentric = false;
+      has_fixed_sel1 = false;
+      fixed_sel1 = selector_uninitialized;
+      is_committed_prefix = true;
+      lit_alts.clear();
+   }
+
+   void add_lit_alt(const char *t, bool sil)
+   {
+      lit_alts.push_back(ConnLiteralAlt{t, sil});
+   }
+};
+
+struct TwoCallBank {
+   std::vector<TwoCallSpec> specs;
+   PrefixTrie prefix_trie;
+   PrefixTrie use_conn_trie;
+   PrefixTrie delay_conn_trie;
+   PrefixTrie interrupt_conn_trie;
+   PrefixTrie postfix_ri_conn_trie;
+
+   void clear()
+   {
+      specs.clear();
+      prefix_trie.clear();
+      use_conn_trie.clear();
+      delay_conn_trie.clear();
+      interrupt_conn_trie.clear();
+      postfix_ri_conn_trie.clear();
+   }
+
+   int push_spec(const TwoCallSpec &sp)
+   {
+      int idx = specs.size();
+      specs.push_back(sp);
+      return idx;
    }
 };
 
@@ -466,9 +539,12 @@ struct MatcherTrieBank {
    PrefixTrie all_pd_concept_trie;
    PrefixTrie call_trie;
    PrefixTrie postfix_repeat_trie;
+   TwoCallBank level_two_call;
+   TwoCallBank all_two_call;
 
    const concept_descriptor *conc_sequential;
    const concept_descriptor *wrapper_descs[WRAP_COUNT];
+   const selector_item *selector_list;
 
    int call_menu_counts[call_list_extent];
    int direction_counts[3];
@@ -512,8 +588,11 @@ struct MatcherTrieBank {
       for (int i = 0; i < call_list_extent; i++) {
          call_menu_counts[i] = 0;
       }
+      level_two_call.clear();
+      all_two_call.clear();
       conc_sequential = nullptr;
       for (int i = 0; i < WRAP_COUNT; i++) wrapper_descs[i] = nullptr;
+      selector_list = nullptr;
       circcer_count = 0;
       all_concept_count = 0;
       level_concept_count = 0;
@@ -1354,6 +1433,7 @@ void build_selector_tries(
    const NewParserVocab &vocab,
    MatcherTrieBank &bank)
 {
+   bank.selector_list = vocab.selector_list;
    if (!vocab.selector_list) return;
    for (int s = 0; s < 4; s++) {
       bld_begin(sc);
@@ -1591,6 +1671,301 @@ void build_postfix_repeat_trie(
       compile_pattern_into_trie(sc, item, c->name, 1, seq++, true, false);
    }
    bld_finish_into(sc, pools, bank.postfix_repeat_trie);
+}
+
+void add_two_call_prefix(
+   BuildScratch &sc,
+   TwoCallBank &bank,
+   int32_t spec_idx,
+   const char *pat,
+   uint32_t rank_idx,
+   bool is_silent)
+{
+   CompiledItem item;
+   item.kind = ui_concept_select;
+   item.index = spec_idx;
+   item.concept_ptr = bank.specs[spec_idx].concept_ptr;
+   item.init_yield = bank.specs[spec_idx].base_yield;
+   item.is_alias = is_silent;
+   compile_pattern_into_trie(sc, item, pat, 1, rank_idx, true, false);
+}
+
+struct DeferredGroupPat {
+   uint8_t bank_kind;
+   const concept_descriptor *c;
+   uint32_t rank_idx;
+   std::string pat;
+   bool is_silent;
+};
+
+void build_two_call_bank(
+   BuildScratch &sc,
+   PoolStorage &pools,
+   const NewParserVocab &vocab,
+   TwoCallBank &bank,
+   const std::vector<int> &clist)
+{
+   bank.clear();
+   int use_group_spec = -1;
+   int delay_group_spec = -1;
+   int interrupt_group_spec = -1;
+   std::vector<DeferredGroupPat> grp_pats;
+
+   auto queue_grp_pat = [&](uint8_t bk, const concept_descriptor *c,
+                            uint32_t ridx, const std::string &pat,
+                            bool sil) {
+      grp_pats.push_back(DeferredGroupPat{bk, c, ridx, pat, sil});
+   };
+
+   bld_begin(sc);
+
+   auto ensure_group_spec = [&](TwoCallConnKind kind, const char *prefix,
+                                bool silent, const concept_descriptor *c,
+                                uint32_t ridx, int &slot) {
+      if (slot < 0) {
+         TwoCallSpec sp;
+         sp.clear();
+         sp.concept_ptr = c;
+         sp.conc_rank_key = RankKey(1, ridx);
+         sp.base_yield = 1;
+         sp.conn_kind = kind;
+         sp.is_committed_prefix = true;
+         slot = bank.push_spec(sp);
+         add_two_call_prefix(sc, bank, slot, prefix, ridx, silent);
+      }
+   };
+
+   auto make_lower_prefix = [](const char *name, char *buf, int cap) {
+      int k = 0;
+      for (const char *p = name; *p && k + 2 < cap; p++) {
+         buf[k++] = ascii_lower(*p);
+      }
+      buf[k++] = ' ';
+      buf[k] = '\0';
+   };
+
+   auto add_lit_two_call = [&](TwoCallSpec &sp, const char *prefix, uint32_t ridx,
+                               bool silent_pfx, const char *c0,
+                               const char *c1 = nullptr,
+                               const char *c2 = nullptr,
+                               const char *c3 = nullptr,
+                               const char *c4 = nullptr) {
+      const char *alts[5] = {c0, c1, c2, c3, c4};
+      for (int a = 0; a < 5 && alts[a]; a++) {
+         sp.add_lit_alt(alts[a], (a > 0) || silent_pfx);
+      }
+      int idx = bank.push_spec(sp);
+      add_two_call_prefix(sc, bank, idx, prefix, ridx, silent_pfx);
+   };
+
+   auto add_use_for_part = [&](TwoCallSpec &sp, const concept_descriptor *c,
+                               uint32_t ridx, const std::string &part) {
+      ensure_group_spec(TCC_GROUP_USE, "use ", false, c, ridx, use_group_spec);
+      std::string base = " for " + part;
+      static const char *const sfx[5] = {": ", " : ", " of ", ", ", " "};
+      for (int k = 0; k < 5; k++) {
+         queue_grp_pat(0, c, ridx, base + sfx[k], k > 0);
+      }
+      std::string pfx = "use for " + part + " ";
+      add_lit_two_call(
+         sp, pfx.c_str(), ridx, true, ": ", " : ", ", ", " of ", " in ");
+   };
+
+   for (int i = 0, n = clist.size(); i < n; i++) {
+      const concept_descriptor *c = &vocab.concept_descriptors[clist[i]];
+      if (!(vocab.concept_kinds[c->kind].concept_prop & CONCPROP__SECOND_CALL)) {
+         continue;
+      }
+      if (c->kind == concept_sequential) continue;
+
+      uint32_t ridx = i;
+      TwoCallSpec sp;
+      sp.clear();
+      sp.concept_ptr = c;
+      sp.conc_rank_key = RankKey(1, ridx);
+      sp.base_yield = 1;
+
+      if (c->kind == concept_trace || c->kind == concept_checkpoint) {
+         char pfx[128];
+         make_lower_prefix(c->name, pfx, sizeof(pfx));
+         add_lit_two_call(sp, pfx, ridx, false, " by ");
+      }
+      else if (c->kind == concept_centers_and_ends) {
+         const char *pfx = "centers ";
+         selector_kind fsel = selector_centers;
+         if (c->arg1 == selector_center6) {
+            pfx = "center 6 ";
+            fsel = selector_center6;
+         }
+         else if (c->arg1 == selector_center2) {
+            pfx = "center 2 ";
+            fsel = selector_center2;
+         }
+         sp.conn_kind = TCC_WHILE_THE_OPP;
+         sp.concentric = (c->arg2 != 0);
+         sp.has_fixed_sel1 = true;
+         sp.fixed_sel1 = fsel;
+         sp.is_committed_prefix = false;
+         int idx = bank.push_spec(sp);
+         add_two_call_prefix(sc, bank, idx, pfx, ridx, false);
+      }
+      else if (c->kind == concept_some_vs_others) {
+         if (c->arg1 == selective_key_own) {
+            add_lit_two_call(sp, "own the @6, ", ridx, false, " by ");
+         }
+         else {
+            sp.conn_kind = TCC_WHILE_THE_OPP;
+            sp.is_committed_prefix = false;
+            if (c->arg1 == selective_key_plain) sp.base_yield = 2;
+            int idx = bank.push_spec(sp);
+            if (c->arg1 == selective_key_plain) {
+               add_two_call_prefix(sc, bank, idx, "@6 ", ridx, false);
+            }
+            else if (c->arg1 == selective_key_disc_dist) {
+               add_two_call_prefix(
+                  sc, bank, idx, "@6 disconnected ", ridx, false);
+            }
+            else if (c->arg1 == selective_key_dyp) {
+               add_two_call_prefix(
+                  sc, bank, idx, "@6 do your part ", ridx, false);
+               TwoCallSpec dyp_sp = sp;
+               dyp_sp.is_committed_prefix = true;
+               int dyp_idx = bank.push_spec(dyp_sp);
+               add_two_call_prefix(
+                  sc, bank, dyp_idx, "do your part, @6 ", ridx, true);
+            }
+         }
+      }
+      else if (c->kind == concept_on_your_own) {
+         add_lit_two_call(sp, "on your own ", ridx, false, " and ");
+      }
+      else if (c->kind == concept_interlace) {
+         add_lit_two_call(sp, "interlace ", ridx, false, " with ");
+      }
+      else if (c->kind == concept_sandwich) {
+         add_lit_two_call(sp, "sandwich ", ridx, false, " around ");
+      }
+      else if (c->kind == concept_special_sequential_4num) {
+         add_lit_two_call(sp, "@9/@9 and @9/@9 ", ridx, false, " and ", " by ");
+      }
+      else if (c->kind == concept_special_sequential_num) {
+         add_use_for_part(sp, c, ridx, "the @u part");
+      }
+      else if (c->kind == concept_special_sequential) {
+         if (c->arg1 == part_key_use) {
+            ensure_group_spec(
+               TCC_GROUP_USE, "use ", false, c, ridx, use_group_spec);
+            queue_grp_pat(0, c, ridx, " in ", false);
+         }
+         else if (c->arg1 == part_key_use_last_part) {
+            add_use_for_part(sp, c, ridx, "the last part");
+         }
+         else if (c->arg1 == part_key_follow_by || c->arg1 == part_key_precede_by) {
+            char pfx[128];
+            make_lower_prefix(c->name, pfx, sizeof(pfx));
+            add_lit_two_call(
+               sp, pfx, ridx, false, ", ", ": ", " : ",
+               cieq_ascii(c->name, "ADD") ? " to " : " by ");
+         }
+         else if (c->arg1 == part_key_start_with) {
+            add_lit_two_call(
+               sp, "start with ", ridx, false, " : ", ": ", ", ", " in ");
+         }
+         else if (c->arg1 == part_key_half_and_half) {
+            add_lit_two_call(sp, "half and half ", ridx, false, " and ", " by ");
+         }
+      }
+      else if (c->kind == concept_replace_nth_part ||
+               c->kind == concept_replace_last_part ||
+               c->kind == concept_interrupt_at_fraction) {
+         struct ReplaceInterruptSpec {
+            concept_kind kind;
+            bool check_arg1;
+            uint32_t arg1;
+            bool is_interrupt;
+            const char *what;
+            bool has_ing_alias;
+         };
+         static const ReplaceInterruptSpec ri_specs[] = {
+            {concept_replace_nth_part, true, 8, false, "the @u part", false},
+            {concept_replace_last_part, true, 0, false, "the last part", false},
+            {concept_replace_nth_part, true, 9, true, "after the @u part", true},
+            {concept_replace_last_part, true, 1, true, "before the last part", false},
+            {concept_interrupt_at_fraction, false, 0, true, "after @9/@9", false}
+         };
+
+         sp.add_lit_alt(" with ", false);
+         sp.add_lit_alt(" with a ", true);
+         int idx = bank.push_spec(sp);
+
+         int prev_delay = delay_group_spec;
+         ensure_group_spec(
+            TCC_GROUP_DELAY, "delay: ", true, c, ridx, delay_group_spec);
+         if (prev_delay < 0) {
+            add_two_call_prefix(
+               sc, bank, delay_group_spec, "delay ", ridx, true);
+         }
+
+         for (const ReplaceInterruptSpec &rs : ri_specs) {
+            if (c->kind != rs.kind || (rs.check_arg1 && c->arg1 != rs.arg1)) {
+               continue;
+            }
+            std::string verb_what =
+               std::string(rs.is_interrupt ? "interrupt " : "replace ") + rs.what;
+            add_two_call_prefix(
+               sc, bank, idx, (verb_what + " of ").c_str(), ridx, false);
+            if (rs.has_ing_alias) {
+               std::string ing = std::string("interrupting ") + rs.what + " of ";
+               add_two_call_prefix(sc, bank, idx, ing.c_str(), ridx, true);
+            }
+            add_two_call_prefix(
+               sc, bank, idx, (verb_what + " ").c_str(), ridx, true);
+            if (rs.is_interrupt) {
+               ensure_group_spec(
+                  TCC_GROUP_INTERRUPT, "interrupt ", true, c, ridx,
+                  interrupt_group_spec);
+               std::string iw = std::string(" ") + rs.what + " with ";
+               queue_grp_pat(2, c, ridx, iw, false);
+               queue_grp_pat(2, c, ridx, iw + "a ", true);
+            }
+            std::string dw = " but " + verb_what + " with ";
+            queue_grp_pat(1, c, ridx, dw, false);
+            queue_grp_pat(1, c, ridx, dw + "a ", true);
+            queue_grp_pat(3, c, ridx, dw, false);
+            queue_grp_pat(3, c, ridx, dw + "a ", true);
+            std::string cw = ", " + verb_what + " with ";
+            queue_grp_pat(3, c, ridx, cw, false);
+            queue_grp_pat(3, c, ridx, cw + "a ", true);
+            break;
+         }
+      }
+   }
+
+   bld_finish_into(sc, pools, bank.prefix_trie);
+
+   // Postfix replace/interrupt yield must exceed UNBRACKETED_SUBCALL_PENALTY (3)
+   // so built-in calls like "turn the star 3/4, interrupt after 1/2 with ..."
+   // win over postfix modifiers even when entered without brackets.
+   constexpr uint8_t POSTFIX_RI_YIELD = 4;
+   PrefixTrie *conn_tries[4] = {
+      &bank.use_conn_trie, &bank.delay_conn_trie,
+      &bank.interrupt_conn_trie, &bank.postfix_ri_conn_trie
+   };
+   for (int bk = 0; bk < 4; bk++) {
+      bld_begin(sc);
+      for (const DeferredGroupPat &gp : grp_pats) {
+         if (gp.bank_kind != bk) continue;
+         CompiledItem item;
+         item.kind = ui_concept_select;
+         item.index = 0;
+         item.concept_ptr = gp.c;
+         item.init_yield = (bk == 3) ? POSTFIX_RI_YIELD : 1;
+         item.is_alias = gp.is_silent;
+         compile_pattern_into_trie(
+            sc, item, gp.pat.c_str(), 1, gp.rank_idx, true, false);
+      }
+      bld_finish_into(sc, pools, *conn_tries[bk]);
+   }
 }
 
 void build_call_trie(
@@ -1881,8 +2256,9 @@ void merge_prebound_into_opts(
 // Matches are tracked in three channels so new syntax and silent spelling
 // aliases never interfere with legacy Tab/Space completion:
 //   CH_CANON   - Legacy canonical syntax (visible in menus, Tab, Space, '?').
-//   CH_UNBRACK - New-syntax parses (parenthesized/bracketed groups, ';',
-//                postfix 'twice'/'thrice'/'<N> times').
+//   CH_UNBRACK - New-syntax parses (inline two-call concepts,
+//                parenthesized/bracketed groups, ';', postfix
+//                'twice'/'thrice'/'<N> times').
 //                Used when CH_CANON has no match, when Enter beats CH_CANON
 //                on yield, or to permit trailing Space after an exact match.
 //   CH_SILENT  - Spelling aliases ("ahso", "zigzag", comma separators, etc.).
@@ -2098,16 +2474,19 @@ struct ShowSpliceFrame {
 };
 
 // Chart nonterminals (memoized per start position in input):
-//   NT_CALL_SEQ       ::= NT_CALL_EXPR (';' NT_CALL_SEQ)?
+//   NT_CALL_SEQ       ::= NT_CALL_MOD (';' NT_CALL_SEQ)?
+//   NT_CALL_MOD       ::= NT_CALL_EXPR PostfixReplaceInterrupt*
 //   NT_CALL_EXPR      ::= NT_CORE_CALL | <parse-direct concept> NT_CALL_EXPR
 //   NT_CORE_CALL      ::= <call trie> PostfixRepeat?
 //                       | '(' NT_CALL_SEQ ')' PostfixRepeat?
 //                       | '[' NT_CALL_SEQ ']' PostfixRepeat?
+//                       | <two-call concept>
 //   PostfixRepeat     ::= 'twice' | 'thrice' | <N> 'times'
 //   NT_TOP_CONCEPT_SEQ::= <any concept> (NT_TOP_CONCEPT_SEQ)?
 //   NT_WORK_ALL_TAIL  ::= <parse-direct concept>+ 'all' NT_CALL_EXPR
 enum ChartNT : uint8_t {
    NT_CALL_SEQ = 0,
+   NT_CALL_MOD,
    NT_CALL_EXPR,
    NT_CORE_CALL,
    NT_TOP_CONCEPT_SEQ,
@@ -2154,6 +2533,7 @@ struct ChartWorkspace {
    bool can_cache_completed;
    bool for_space;
    bool allow_all_concepts;
+   bool two_couple_calling;
    int max_direction_kind;
    uint32_t cur_gen;
    std::vector<AstNode> ast_nodes;
@@ -2170,6 +2550,7 @@ struct ChartWorkspace {
       can_cache_completed(false),
       for_space(false),
       allow_all_concepts(false),
+      two_couple_calling(false),
       max_direction_kind(0),
       cur_gen(0)
    {}
@@ -2184,6 +2565,7 @@ struct ChartWorkspace {
       bool cache_comp,
       bool space_key,
       bool allow_all,
+      bool two_couple,
       int max_dir)
    {
       fatal_fn = fatal;
@@ -2195,6 +2577,7 @@ struct ChartWorkspace {
       can_cache_completed = cache_comp;
       for_space = space_key;
       allow_all_concepts = allow_all;
+      two_couple_calling = two_couple;
       max_direction_kind = max_dir;
       cur_gen++;
       if (cur_gen == 0) {
@@ -3667,6 +4050,39 @@ bool match_literal_ci(
    return true;
 }
 
+bool is_valid_opposite_selector(
+   const ChartWorkspace &ws,
+   selector_kind sel1,
+   selector_kind sel2)
+{
+   if (!ws.bank || !ws.bank->selector_list ||
+       sel1 == selector_uninitialized || sel2 == selector_uninitialized) {
+      return false;
+   }
+   const selector_item *sel_list = ws.bank->selector_list;
+   selector_kind opp = sel_list[sel1].opposite;
+   if (ws.two_couple_calling) {
+      switch (opp) {
+      case selector_outer6: opp = selector_ends; break;
+      case selector_farsix: opp = selector_fartwo; break;
+      case selector_nearsix: opp = selector_neartwo; break;
+      case selector_farfive: opp = selector_farthest1; break;
+      case selector_nearfive: opp = selector_nearest1; break;
+      default: break;
+      }
+   }
+   return sel2 == opp ||
+          sel2 == sel_list[sel1].opposite ||
+          sel_list[sel2].opposite == sel1;
+}
+
+const TwoCallBank &active_two_call_bank(const ChartWorkspace &ws)
+{
+   return ws.allow_all_concepts
+          ? ws.bank->all_two_call
+          : ws.bank->level_two_call;
+}
+
 const PrefixTrie &active_concept_trie(const ChartWorkspace &ws)
 {
    return ws.allow_all_concepts
@@ -4334,11 +4750,22 @@ struct SimpleTrieHooks : public TrieCursorHooks {
          return;
       }
 
+      bool had_canon_space = false;
       NodePartial np;
       if (describe_node_partial(
              trie, node_idx, used_silent, prefix_ext, exact_node, true, 1,
              np)) {
+         had_canon_space = np.space_ok;
          on_node_partial(np, opts, used_silent);
+      }
+      if (!used_silent && ws.for_space && prefix_ext.empty() &&
+          !had_canon_space && u.all_sum(p).space_ok) {
+         NodePartial snp;
+         if (describe_node_partial(
+                trie, node_idx, true, prefix_ext, exact_node, true, 1, snp) &&
+             snp.space_ok) {
+            on_node_partial(snp, opts, true);
+         }
       }
    }
 
@@ -4686,6 +5113,430 @@ void eval_paren_group(ChartWorkspace &ws, int start, SpanEntry &se)
    eval_delimited_group(ws, start, false, true, se);
 }
 
+// Evaluate an arm of an inline two-call concept: NT_CALL_EXPR plus optional
+// '[' NT_CALL_SEQ ']' (including single-call bracketed arms like
+// "interlace [swing thru] with [circulate]").
+void eval_two_call_arm(
+   ChartWorkspace &ws,
+   int pos,
+   SpanEntry &arm)
+{
+   const SpanEntry &ce = eval_span(ws, NT_CALL_EXPR, pos);
+   merge_span_entry_into(ws, arm, ce, false);
+
+   if (pos < ws.user_len && ws.user[pos] == '[') {
+      eval_delimited_group(ws, pos, true, false, arm);
+   }
+}
+
+void push_two_call_conn_show(
+   ChartWorkspace &ws,
+   const concept_descriptor *cptr,
+   const call_conc_option_state &conc_opts,
+   RankKey conc_rank,
+   const SpanChannelSummary &c1,
+   const std::string &ext_prefix,
+   SpanEntry &se)
+{
+   ShowChartItem sc;
+   sc.sort_key.push_back(conc_rank.base());
+   sc.ast_idx = ws.make_wrap(
+      cptr, conc_opts, c1.primary_ast, NO_AST, c1.indent, conc_rank);
+   sc.indent = c1.indent;
+   sc.is_alias = true;
+   sc.from_call = true;
+   sc.ends_at_call = true;
+   sc.full_ext = ext_prefix + "<ANYTHING>";
+   se.shows.push(sc, true);
+}
+
+void combine_two_call_arms(
+   ChartWorkspace &ws,
+   const concept_descriptor *cptr,
+   const call_conc_option_state &conc_opts,
+   RankKey conc_rank,
+   uint8_t base_yield,
+   ChannelKind mid_ch,
+   const SpanChannelSummary &c1,
+   int,
+   int c2_start,
+   SpanEntry &se)
+{
+   SpanEntry arm2;
+   eval_two_call_arm(ws, c2_start, arm2);
+
+   for (const SpanOutcome &o : arm2.outcomes) {
+      for (ChannelKind cch : kAllChannels) {
+         const SpanChannelSummary &c2 = o.ch[cch];
+         if (!c2.has_best()) continue;
+         ChannelKind out_ch = combine_new_syntax_channel(mid_ch, cch);
+         SpanChannelSummary ns = pair_summary(
+            ws, cptr, conc_opts, conc_rank, c1, c2, base_yield);
+         add_completed_outcome(ws, se.outcomes, out_ch, o.end_pos, false, ns);
+         if (o.end_pos == ws.user_len && !ws.showing) {
+            ext_record_exact_summary(ws, se.ext[out_ch], ns);
+         }
+      }
+   }
+
+   if (ws.showing) {
+      arm2.shows.for_each([&](const ShowChartItem &sc2, bool) {
+         if (!sc2.ends_at_call && !sc2.is_parse_direct) return;
+         ShowChartItem out_sc = sc2;
+         out_sc.ast_idx = ws.make_wrap(
+            cptr, conc_opts, c1.primary_ast, sc2.ast_idx,
+            c1.indent || sc2.indent, conc_rank);
+         out_sc.indent = c1.indent || sc2.indent;
+         out_sc.is_alias = true;
+         out_sc.from_call = true;
+         se.shows.push(out_sc, true);
+      });
+      return;
+   }
+
+   ChannelKind base_out_ch = combine_new_syntax_channel(mid_ch, CH_CANON);
+   for_each_collapsed_child_ext(
+      ws, arm2, base_out_ch,
+      [&](const ChartExtAgg &ce, ChannelKind out_ch) {
+         ChartExtAgg &tgt = se.ext[out_ch];
+         if (ce.space_ok) tgt.space_ok = true;
+         if (ce.proper_count == 0) return;
+         uint32_t rep =
+            (ce.rep_ast() != NO_AST)
+            ? ws.make_wrap(cptr, conc_opts, c1.primary_ast, ce.rep_ast(),
+                           c1.indent, conc_rank)
+            : NO_AST;
+         ext_record_proper(
+            ws, tgt, sat_mul_u32(c1.exact_count, ce.proper_count),
+            add_yield(base_yield,
+                      add_yield(c1.exact_min_yield, ce.best_partial_yield)),
+            ce.best_partial_yield_count, rep, c1.indent, ce.proper_lcp,
+            ce.space_ok, ce.exact_count == 0 && ce.ends_at_leaf);
+      });
+}
+
+struct GroupConnHooks : public SimpleTrieHooks {
+   int start_pos;
+   const SpanChannelSummary &c1;
+   ChannelKind prefix_ch;
+   SpanEntry &se;
+
+   GroupConnHooks(
+      ChartWorkspace &w,
+      int sp,
+      const SpanChannelSummary &s1,
+      ChannelKind pch,
+      SpanEntry &out) :
+      SimpleTrieHooks(w), start_pos(sp), c1(s1), prefix_ch(pch), se(out)
+   {}
+
+   void on_exact_item(
+      const CompiledItem &it,
+      int end_pos,
+      const call_conc_option_state &opts,
+      bool used_silent,
+      bool) override
+   {
+      ChannelKind ch = combine_new_syntax_channel(
+         (used_silent || it.is_alias) ? CH_SILENT : CH_CANON, prefix_ch);
+      combine_two_call_arms(
+         ws, it.concept_ptr, opts, it.rank_key, it.init_yield, ch, c1,
+         start_pos, end_pos, se);
+   }
+
+   void on_partial_shows(
+      const ShowLists &local_shows,
+      const call_conc_option_state &opts) override
+   {
+      for (const ShowChartItem &src : local_shows.canon) {
+         if (src.full_ext.empty()) continue;
+         push_two_call_conn_show(
+            ws, ws.ast_nodes[src.ast_idx].concept_ptr, opts,
+            ws.ast_nodes[src.ast_idx].rank_key, c1, src.full_ext, se);
+      }
+   }
+
+   void on_node_partial(
+      const NodePartial &np,
+      const call_conc_option_state &opts,
+      bool used_silent) override
+   {
+      uint32_t rep = ws.make_wrap(
+         np.item->concept_ptr, opts, c1.primary_ast, NO_AST,
+         c1.indent, np.item->rank_key);
+      ChannelKind tgt_ch = combine_new_syntax_channel(
+         used_silent ? CH_SILENT : CH_CANON, prefix_ch);
+      ext_record_proper(
+         ws, se.ext[tgt_ch], np.count,
+         add_yield(np.item->init_yield, c1.exact_min_yield), np.y_count,
+         rep, c1.indent, np.ext, np.space_ok, false);
+   }
+};
+
+void match_while_the_opp(
+   ChartWorkspace &ws,
+   const TwoCallSpec &spec,
+   const call_conc_option_state &prefix_opts,
+   ChannelKind mid_ch,
+   const SpanChannelSummary &c1,
+   int start_pos,
+   int conn_pos,
+   SpanEntry &se)
+{
+   selector_kind sel1 = spec.has_fixed_sel1 ? spec.fixed_sel1 : prefix_opts.who.who[0];
+   bool silent_until_word = !spec.is_committed_prefix;
+
+   auto add_conn_partial = [&](ChannelKind ch, const std::string &ext,
+                               bool sp_ok, bool typed_word) {
+      if (ws.showing) {
+         if (typed_word || spec.is_committed_prefix) {
+            push_two_call_conn_show(
+               ws, spec.concept_ptr, prefix_opts, spec.conc_rank_key,
+               c1, ext, se);
+         }
+         return;
+      }
+      ChannelKind out_ch =
+         (ch == CH_SILENT || (silent_until_word && !typed_word))
+         ? CH_SILENT : CH_UNBRACK;
+      uint32_t rep = ws.make_wrap(
+         spec.concept_ptr, prefix_opts, c1.primary_ast, NO_AST,
+         c1.indent, spec.conc_rank_key);
+      ext_record_proper(
+         ws, se.ext[out_ch], 1, add_yield(spec.base_yield, c1.exact_min_yield),
+         1, rep, c1.indent, ext, sp_ok, false);
+   };
+
+   if (conn_pos == ws.user_len) {
+      add_conn_partial(mid_ch, " while the ", true, false);
+      return;
+   }
+
+   const char *tail = spec.concentric ? " concentric " : " ";
+   auto match_tail = [&](int ep, ChannelKind sch) {
+      if (ep == ws.user_len) {
+         add_conn_partial(sch, std::string(tail), true, true);
+         return;
+      }
+      int p_after_tail = -1;
+      std::string rem_tail;
+      if (!match_literal_ci(
+             ws.user, ep, ws.user_len, tail, p_after_tail, rem_tail)) {
+         return;
+      }
+      if (!rem_tail.empty()) {
+         add_conn_partial(sch, rem_tail, rem_tail[0] == ' ', true);
+      }
+      else {
+         combine_two_call_arms(
+            ws, spec.concept_ptr, prefix_opts, spec.conc_rank_key,
+            spec.base_yield, sch, c1, start_pos, p_after_tail, se);
+      }
+   };
+
+   static const char *const w_forms[2] = {" while the ", ", while the "};
+   for (int fi = 0; fi < 2; fi++) {
+      int p_after_w = -1;
+      std::string rem_w;
+      if (!match_literal_ci(ws.user, conn_pos, ws.user_len, w_forms[fi],
+                            p_after_w, rem_w)) {
+         continue;
+      }
+      ChannelKind wch = combine_new_syntax_channel(
+         (fi == 1) ? CH_SILENT : CH_CANON, mid_ch);
+      if (!rem_w.empty()) {
+         bool typed_word = (fi == 1) || (p_after_w - conn_pos > 1);
+         add_conn_partial(wch, rem_w, rem_w[0] == ' ', typed_word);
+         continue;
+      }
+
+      auto try_opp_word = [&](const char *word) {
+         int ep = -1;
+         std::string rem;
+         if (!match_literal_ci(
+                ws.user, p_after_w, ws.user_len, word, ep, rem)) {
+            return;
+         }
+         if (!rem.empty()) {
+            std::string ext = rem + tail;
+            add_conn_partial(wch, ext, ext[0] == ' ', true);
+         }
+         else {
+            match_tail(ep, wch);
+         }
+      };
+
+      try_opp_word("others");
+      if (ws.bank && ws.bank->selector_list) {
+         for (int si = 1; si < selector_SOME_START; si++) {
+            selector_kind s2 = static_cast<selector_kind>(si);
+            if (is_valid_opposite_selector(ws, sel1, s2)) {
+               try_opp_word(ws.bank->selector_list[si].name);
+            }
+         }
+      }
+   }
+}
+
+void eval_two_call_conn(
+   ChartWorkspace &ws,
+   const TwoCallBank &bank,
+   const TwoCallSpec &spec,
+   const call_conc_option_state &prefix_opts,
+   ChannelKind prefix_ch,
+   const SpanChannelSummary &c1,
+   int start_pos,
+   int conn_pos,
+   SpanEntry &se)
+{
+   if (spec.conn_kind == TCC_WHILE_THE_OPP) {
+      match_while_the_opp(
+         ws, spec, prefix_opts, prefix_ch, c1, start_pos, conn_pos, se);
+      return;
+   }
+
+   if (spec.conn_kind == TCC_GROUP_USE ||
+       spec.conn_kind == TCC_GROUP_DELAY ||
+       spec.conn_kind == TCC_GROUP_INTERRUPT) {
+      const PrefixTrie *ct = &bank.use_conn_trie;
+      if (spec.conn_kind == TCC_GROUP_DELAY) ct = &bank.delay_conn_trie;
+      else if (spec.conn_kind == TCC_GROUP_INTERRUPT) ct = &bank.interrupt_conn_trie;
+
+      GroupConnHooks chooks(ws, start_pos, c1, prefix_ch, se);
+      walk_trie(ws, *ct, conn_pos, prefix_opts, chooks);
+      return;
+   }
+
+   for (const ConnLiteralAlt &alt : spec.lit_alts) {
+      ChannelKind ach =
+         (alt.is_silent || prefix_ch == CH_SILENT) ? CH_SILENT : prefix_ch;
+      int end_c = -1;
+      std::string rem_c;
+      if (!match_literal_ci(ws.user, conn_pos, ws.user_len, alt.text, end_c, rem_c))
+         continue;
+      if (!rem_c.empty()) {
+         if (ws.showing) {
+            if (!alt.is_silent && (end_c > conn_pos || spec.is_committed_prefix)) {
+               push_two_call_conn_show(
+                  ws, spec.concept_ptr, prefix_opts, spec.conc_rank_key,
+                  c1, rem_c, se);
+            }
+            continue;
+         }
+         uint32_t rep = ws.make_wrap(
+            spec.concept_ptr, prefix_opts, c1.primary_ast, NO_AST,
+            c1.indent, spec.conc_rank_key);
+         ChannelKind tgt_ch = combine_new_syntax_channel(ach, CH_CANON);
+         bool sp = (rem_c[0] == ' ');
+         ext_record_proper(
+            ws, se.ext[tgt_ch], 1, add_yield(spec.base_yield, c1.exact_min_yield),
+            1, rep, c1.indent, rem_c, sp, false);
+         continue;
+      }
+      combine_two_call_arms(
+         ws, spec.concept_ptr, prefix_opts, spec.conc_rank_key, spec.base_yield,
+         ach, c1, start_pos, end_c, se);
+   }
+}
+
+struct TwoCallPrefixHooks : public SimpleTrieHooks {
+   const TwoCallBank &bank;
+   int start_pos;
+   SpanEntry &se;
+
+   TwoCallPrefixHooks(
+      ChartWorkspace &w,
+      const TwoCallBank &b,
+      int sp,
+      SpanEntry &out) :
+      SimpleTrieHooks(w), bank(b), start_pos(sp), se(out)
+   {}
+
+   bool allow_exact_at_end() const override { return false; }
+   bool collect_shows_on_partial() const override { return false; }
+
+   // Only committed prefixes (unambiguously two-call) offer completions; use
+   // NO_AST so incomplete prefixes are never accepted as complete on Enter.
+   void on_node_partial(
+      const NodePartial &np,
+      const call_conc_option_state &,
+      bool used_silent) override
+   {
+      if (!bank.specs[np.item->index].is_committed_prefix) return;
+      ext_record_proper(
+         ws, se.ext[used_silent ? CH_SILENT : CH_UNBRACK], np.count,
+         np.item->init_yield, np.y_count, NO_AST, false, np.ext,
+         np.space_ok, false);
+   }
+
+   void on_exact_before_end(
+      const PrefixTrie &trie,
+      uint32_t node_idx,
+      int end_pos,
+      const call_conc_option_state &opts,
+      bool used_silent,
+      const RankVec &) override
+   {
+      const PoolStorage &p = trie.pool();
+      const TrieNode &u = trie.node(node_idx);
+      SpanEntry c1_span;
+      eval_two_call_arm(ws, end_pos, c1_span);
+
+      uint32_t nex = u.num_exact_items;
+      for (uint32_t i = 0; i < nex; i++) {
+         const CompiledItem &it = trie.item(u.exact_item_idx(p, i));
+         const TwoCallSpec &spec = bank.specs[it.index];
+         ChannelKind pch = (used_silent || it.is_alias) ? CH_SILENT : CH_UNBRACK;
+
+         for (const SpanOutcome &o1 : c1_span.outcomes) {
+            for (ChannelKind cch : kAllChannels) {
+               if (!o1.ch[cch].has_best()) continue;
+               ChannelKind mch = combine_new_syntax_channel(pch, cch);
+               eval_two_call_conn(
+                  ws, bank, spec, opts, mch, o1.ch[cch], start_pos, o1.end_pos, se);
+            }
+         }
+
+         if (!ws.showing && spec.is_committed_prefix) {
+            for_each_collapsed_child_ext(
+               ws, c1_span, pch,
+               [&](const ChartExtAgg &c1e, ChannelKind mch) {
+                  if (c1e.proper_count == 0) return;
+                  uint32_t rep =
+                     (c1e.rep_ast() != NO_AST)
+                     ? ws.make_wrap(spec.concept_ptr, opts, c1e.rep_ast(),
+                                    NO_AST, false, spec.conc_rank_key)
+                     : NO_AST;
+                  ext_record_proper(
+                     ws, se.ext[mch], c1e.proper_count,
+                     add_yield(spec.base_yield, c1e.best_partial_yield),
+                     c1e.best_partial_yield_count, rep, false,
+                     c1e.proper_lcp, c1e.space_ok, false);
+               });
+         }
+         else if (ws.showing && spec.is_committed_prefix) {
+            c1_span.shows.for_each([&](const ShowChartItem &sc1, bool) {
+               if (sc1.full_ext.empty()) return;
+               ShowChartItem out_sc = sc1;
+               out_sc.ast_idx = ws.make_wrap(
+                  spec.concept_ptr, opts, sc1.ast_idx, NO_AST,
+                  sc1.indent, spec.conc_rank_key);
+               out_sc.is_alias = true;
+               out_sc.from_call = true;
+               se.shows.push(out_sc, true);
+            });
+         }
+      }
+   }
+};
+
+void eval_two_call_inline(ChartWorkspace &ws, int start, SpanEntry &se)
+{
+   const TwoCallBank &bank = active_two_call_bank(ws);
+   TwoCallPrefixHooks hooks(ws, bank, start, se);
+   walk_trie(ws, bank.prefix_trie, start, empty_call_opts(), hooks);
+}
+
 enum ConceptParseMode : uint8_t {
    CM_CALL_EXPR = 0,
    CM_STANDALONE,
@@ -4978,11 +5829,56 @@ void eval_call_expr(ChartWorkspace &ws, int start)
    walk_concepts(ws, active_pd_concept_trie(ws), start, CM_CALL_EXPR, se);
 }
 
+void eval_call_mod(ChartWorkspace &ws, int start)
+{
+   SpanEntry &se = ws.slot(NT_CALL_MOD, start);
+
+   const SpanEntry &expr = eval_span(ws, NT_CALL_EXPR, start);
+   merge_span_entry_into(ws, se, expr, false);
+
+   const TwoCallBank &bank = active_two_call_bank(ws);
+   if (bank.postfix_ri_conn_trie.empty() || start >= ws.user_len) return;
+
+   std::vector<SpanOutcome> frontier = expr.outcomes;
+   while (!frontier.empty()) {
+      SpanEntry step;
+      for (const SpanOutcome &o : frontier) {
+         int p = o.end_pos;
+         if (p <= start || p >= ws.user_len) continue;
+         int conn_pos = -1;
+         if (ws.user[p] == ',') {
+            conn_pos = p;
+         }
+         else if (ws.user[p] == ' ') {
+            int q = p;
+            while (q < ws.user_len && ws.user[q] == ' ') q++;
+            if (q < ws.user_len && ascii_lower(ws.user[q]) == 'b') {
+               conn_pos = q - 1;
+            }
+         }
+         if (conn_pos < 0) continue;
+
+         for (ChannelKind cch : kAllChannels) {
+            const SpanChannelSummary &c1 = o.ch[cch];
+            if (!c1.has_best()) continue;
+            ChannelKind pch = combine_new_syntax_channel(CH_CANON, cch);
+            GroupConnHooks chooks(ws, start, c1, pch, step);
+            walk_trie(
+               ws, bank.postfix_ri_conn_trie, conn_pos, empty_call_opts(),
+               chooks);
+         }
+      }
+      merge_span_entry_into(ws, se, step, false);
+      if (step.outcomes.empty()) break;
+      frontier.swap(step.outcomes);
+   }
+}
+
 void eval_call_seq(ChartWorkspace &ws, int start)
 {
    SpanEntry &se = ws.slot(NT_CALL_SEQ, start);
 
-   const SpanEntry &expr = eval_span(ws, NT_CALL_EXPR, start);
+   const SpanEntry &expr = eval_span(ws, NT_CALL_MOD, start);
    merge_span_entry_into(ws, se, expr, false);
 
    if (!ws.bank->conc_sequential || start >= ws.user_len) return;
@@ -5103,12 +5999,16 @@ const SpanEntry &eval_span(ChartWorkspace &ws, ChartNT nt, int start)
    case NT_CALL_SEQ:
       eval_call_seq(ws, start);
       break;
+   case NT_CALL_MOD:
+      eval_call_mod(ws, start);
+      break;
    case NT_CALL_EXPR:
       eval_call_expr(ws, start);
       break;
    case NT_CORE_CALL:
       eval_simple_call_impl(ws, start, start == 0 && ws.call_menu >= 0, se);
       eval_paren_group(ws, start, se);
+      eval_two_call_inline(ws, start, se);
       break;
    case NT_TOP_CONCEPT_SEQ:
       walk_concepts(ws, active_concept_trie(ws), start, CM_STANDALONE, se);
@@ -5394,8 +6294,16 @@ ChartExtAgg select_active_channel(
              active.best_exact.exact_min_yield)))) {
       ext_merge_from(ws, active, col_silent);
    }
-   else if (active.exact_count > 0 && col_silent.space_ok &&
-            user_bracket_depth <= 0) {
+   else if (col_silent.space_ok &&
+            ((active.exact_count > 0 && user_bracket_depth <= 0) ||
+             (ws.for_space && active.exact_count == 0 && !active.space_ok &&
+              (active.proper_lcp.empty() ||
+               active.proper_lcp[0] == ':' ||
+               active.proper_lcp[0] == ',')))) {
+      if (ws.for_space && active.exact_count == 0 && !active.proper_lcp.empty()) {
+         active.lcp.clear();
+         active.proper_lcp.clear();
+      }
       active.space_ok = true;
       active.total_count = sat_add(active.total_count, col_silent.proper_count);
    }
@@ -5666,15 +6574,18 @@ void NewParser::initialize(const NewParserVocab &vocab)
       sc, pools, vocab, bank.level_pd_concept_trie, lvl_cl, true);
    build_call_trie(sc, pools, vocab, bank);
    build_postfix_repeat_trie(sc, pools, vocab, bank, all_cl);
+   build_two_call_bank(sc, pools, vocab, bank.level_two_call, lvl_cl);
    if (all_cl.size() == lvl_cl.size()) {
       bank.all_concept_trie = bank.level_concept_trie;
       bank.all_pd_concept_trie = bank.level_pd_concept_trie;
+      bank.all_two_call = bank.level_two_call;
    }
    else {
       build_concept_trie_from_list(
          sc, pools, vocab, bank.all_concept_trie, all_cl);
       build_concept_trie_from_list(
          sc, pools, vocab, bank.all_pd_concept_trie, all_cl, true);
+      build_two_call_bank(sc, pools, vocab, bank.all_two_call, all_cl);
    }
    m_impl->initialized = true;
 }
@@ -5730,7 +6641,7 @@ int NewParser::match(
    ws.begin(
       m_impl->pools.fatal_fn, &m_impl->bank, user, user_len, query.which_commands,
       query.showing, query.can_cache_completed, query.for_space,
-      query.allowing_all_concepts, eff_max_dir);
+      query.allowing_all_concepts, query.two_couple_calling, eff_max_dir);
 
    ChartParseCollectors col;
    run_query_for_menu(ws, query.which_commands, col);

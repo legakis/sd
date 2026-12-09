@@ -2745,6 +2745,7 @@ NewParserVocab make_session_new_parser_vocab(dance_level level)
    v.number_of_circcers = number_of_circcers;
 
    v.concept_descriptors = concept_descriptor_table;
+   v.concept_kinds = concept_table;
    v.useful_concept_indices = useful_concept_indices;
 
    v.selector_list = selector_list;
@@ -2802,6 +2803,7 @@ int matcher_class::match_user_input_new(
    query.can_cache_completed = can_cache_completed;
    query.for_space = for_space;
    query.allowing_all_concepts = allowing_all_concepts;
+   query.two_couple_calling = two_couple_calling;
    query.max_direction_kind = last_direction_kind;
 
    NewParserOutput out;
