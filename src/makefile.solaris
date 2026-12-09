@@ -76,8 +76,8 @@ SD_OBJS = sdmain.o sdutil.o sdbasic.o sdinit.o \
 SDX11_SRC = sdui-x11.c
 SDX11_OBJ = sdui-x11.o
 
-SDTTY_SRCS = sdui-tty.cpp sdmatch.cpp sdui-ttu.cpp
-SDTTY_OBJS = sdui-tty.o sdmatch.o sdui-ttu.o
+SDTTY_SRCS = sdui-tty.cpp sdmatch.cpp sdmatch_new.cpp sdui-ttu.cpp
+SDTTY_OBJS = sdui-tty.o sdmatch.o sdmatch_new.o sdui-ttu.o
 
 SDTTY_LINK_OBJS = $(SD_OBJS) $(SDTTY_OBJS)
 
@@ -130,6 +130,8 @@ mkcalls.o: database.h
 sdinit.cpp: mapcachefile.h sort.h
 
 mapcachefile.cpp: mapcachefile.h
+
+sdmatch_new.o: sdmatch_new.h
 
 $(SD_OBJS) $(SDX11_OBJ) $(SDTTY_OBJS): sd.h database.h
 

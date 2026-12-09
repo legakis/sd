@@ -42,7 +42,7 @@ SD_OBJS = sdmain.o sdutil.o sdbasic.o sdinit.o \
           sdpick.o sdsi.o
 
 SDX11_OBJ = sdui-x11.o
-SDTTY_OBJS = sdui-tty.o sdmatch.o sdui-ttu.o
+SDTTY_OBJS = sdui-tty.o sdmatch.o sdmatch_new.o sdui-ttu.o
 
 SDTTY_LINK_OBJS = $(SD_OBJS) $(SDTTY_OBJS)
 
@@ -86,6 +86,8 @@ dbcomp.o sdmain.o sdsi.o sdui-x11.o: paths.h
 dbcomp.o: database.h
 
 $(SD_OBJS) $(SDX11_OBJ) $(SDTTY_OBJS): sd.h database.h
+
+sdmatch_new.o: sdmatch_new.h
 
 .SUFFIXES: .cpp
 

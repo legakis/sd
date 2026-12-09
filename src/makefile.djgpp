@@ -37,7 +37,7 @@ SD_OBJS = sdmain.o sdutil.o sdbasic.o sdinit.o \
 
 # Note:  If change this list, make corresponding changes
 # in pcfiles.lst.
-SDTTY_OBJS = sdui-tty.o sdmatch.o sdui-tpc.o
+SDTTY_OBJS = sdui-tty.o sdmatch.o sdmatch_new.o sdui-tpc.o
 
 # pcfiles.lst should have SD_OBJS + SDTTY_OBJS
 SDTTY_LINK_OBJS = @pcfiles.lst
@@ -71,6 +71,8 @@ dbcomp.o sdmain.o sdsi.o: paths.h
 dbcomp.o: database.h
 
 $(SD_OBJS) $(SDTTY_OBJS): sd.h database.h
+
+sdmatch_new.o: sdmatch_new.h
 
 RM = del
 
