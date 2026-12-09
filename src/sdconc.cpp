@@ -6053,7 +6053,13 @@ extern void selective_move(
 }
 
 
-extern void inner_selective_move(
+static const expand::thing compress_heads4x4 =
+   {{10, 13, 14, 1, 2, 5, 6, 9}, s2x4, s4x4, 0};
+static const expand::thing compress_sides4x4 =
+   {{6, 9, 10, 13, 14, 1, 2, 5}, s2x4, s4x4, 1};
+
+
+static void inner_selective_move_impl(
    setup *ss,
    setup_command *cmd1,
    setup_command *cmd2,
@@ -6856,8 +6862,6 @@ extern void inner_selective_move(
    // Just do it, as though sequence had started that way.
 
    if (orig_indicator == selective_key_plain || orig_indicator == selective_key_plain_no_live_subsets) {
-      static const expand::thing compress_heads4x4 = {{10, 13, 14, 1, 2, 5, 6, 9}, s2x4, s4x4, 0};
-      static const expand::thing compress_sides4x4 = {{6, 9, 10, 13, 14, 1, 2, 5}, s2x4, s4x4, 1};
       static const expand::thing compress_headsalamo = {{7, 0, 1, 2, 3, 4, 5, 6}, s2x4, s_alamo, 0};
       static const expand::thing compress_sidesalamo = {{5, 6, 7, 0, 1, 2, 3, 4}, s2x4, s_alamo, 1};
 
@@ -8815,4 +8819,176 @@ extern void inner_selective_move(
    }
 
    move(ss, false, result);
+}
+
+
+static bool classify_sqset_selection(
+   const setup &saved_ss,
+   selector_kind ls,
+   const call_conc_option_state &saved_opts,
+   const warning_info &saved_warns,
+   uint32_t &bigend_llmask,
+   uint32_t &bigend_ssmask)
+{
+   bigend_llmask = 0;
+   bigend_ssmask = 0;
+   try {
+      current_options.who.who[0] = ls;
+      for (int i = 0; i <= 15; i++) {
+         bigend_llmask <<= 1;
+         bigend_ssmask <<= 1;
+         if (saved_ss.people[i].id1) {
+            bigend_llmask |= 1;
+            if (selectp(&saved_ss, i))
+               bigend_ssmask |= 1;
+         }
+      }
+      current_options = saved_opts;
+      return true;
+   }
+   catch (error_flag_type) {
+      current_options = saved_opts;
+      configuration::restore_warnings(saved_warns);
+      return false;
+   }
+}
+
+
+extern void inner_selective_move(
+   setup *ss,
+   setup_command *cmd1,
+   setup_command *cmd2,
+   selective_key indicator,
+   int others,  // -1 - only selectees do the call, others can still roll
+                //  0 - only selectees do the call, others can't roll
+                //  1 - both sets
+                //  9 - same sex disconnected: both sets, same call, no selector
+   uint32_t arg2,
+   bool demand_both_setups_live,
+   uint32_t override_selector,
+   const who_list &selector_to_use,
+   uint32_t modsa1,
+   uint32_t modsb1,
+   setup *result) THROW_DECL
+{
+   bool eligible_sqset_fallback =
+      (ss->kind == s4x4 &&
+       indicator == selective_key_plain &&
+       others == 0 &&
+       !cmd2 &&
+       arg2 == 0 &&
+       override_selector == 0 &&
+       (ss->cmd.restrained_selector_decoder[0] |
+        ss->cmd.restrained_selector_decoder[1]) == 0 &&
+       cmd1 &&
+       cmd1->parseptr &&
+       !cmd1->callspec);
+
+   if (!eligible_sqset_fallback) {
+      inner_selective_move_impl(ss, cmd1, cmd2, indicator, others, arg2,
+                                demand_both_setups_live, override_selector,
+                                selector_to_use, modsa1, modsb1, result);
+      return;
+   }
+
+   setup saved_ss = *ss;
+   setup_command saved_cmd1 = *cmd1;
+   call_conc_option_state saved_opts = current_options;
+   warning_info saved_warns = configuration::save_warnings();
+
+   try {
+      inner_selective_move_impl(ss, cmd1, cmd2, indicator, others, arg2,
+                                demand_both_setups_live, override_selector,
+                                selector_to_use, modsa1, modsb1, result);
+      return;
+   }
+   catch (error_flag_type orig_err) {
+      *ss = saved_ss;
+      *cmd1 = saved_cmd1;
+      current_options = saved_opts;
+      configuration::restore_warnings(saved_warns);
+      if (orig_err >= error_flag_no_retry)
+         throw orig_err;
+
+      saved_error_info saved_err;
+      saved_err.collect(orig_err);
+
+      // Do not re-run calls already handled by the sequence-starter /
+      // special-promenade block.
+      final_and_herit_flags local_flags;
+      local_flags.clear_all_herit_and_final_bits();
+      parse_block *parseptrcopy =
+         process_final_concepts(saved_cmd1.parseptr, false, &local_flags, false, false);
+      if (parseptrcopy && parseptrcopy->call) {
+         const calldefn *cs = &parseptrcopy->call->the_defn;
+         if ((cs->callflags1 & CFLAG1_SEQUENCE_STARTER) ||
+             cs->schema == schema_concentric_specialpromenade ||
+             cs->schema == schema_cross_concentric_specialpromenade) {
+            saved_err.throw_saved_error();
+         }
+      }
+
+      selector_kind ls = selector_to_use.who[0];
+      if (ls == selector_outsides)
+         ls = selector_ends;
+      if (ls >= selector_RECURSIVE_START)
+         saved_err.throw_saved_error();
+
+      uint32_t bigend_llmask = 0;
+      uint32_t bigend_ssmask = 0;
+      if (!classify_sqset_selection(saved_ss, ls, saved_opts, saved_warns,
+                                    bigend_llmask, bigend_ssmask) ||
+          bigend_llmask != 0x6666 ||
+          (bigend_ssmask != 0x0606 && bigend_ssmask != 0x6060)) {
+         saved_err.throw_saved_error();
+      }
+
+      setup fallback_ss = saved_ss;
+      expand::compress_setup((bigend_ssmask == 0x0606) ?
+                             compress_heads4x4 : compress_sides4x4,
+                             &fallback_ss);
+
+      // Require the two selected couples to face in toward the center
+      // (spots 1,2 facing south; spots 5,6 facing north) so couples facing out
+      // after e.g. "heads u-turn back" do not step in backwards.
+      if ((fallback_ss.people[1].id1 & d_mask) != d_south ||
+          (fallback_ss.people[2].id1 & d_mask) != d_south ||
+          (fallback_ss.people[5].id1 & d_mask) != d_north ||
+          (fallback_ss.people[6].id1 & d_mask) != d_north) {
+         saved_err.throw_saved_error();
+      }
+
+      fallback_ss.cmd = saved_ss.cmd;
+      fallback_ss.cmd.parseptr = saved_cmd1.parseptr;
+      fallback_ss.cmd.callspec = saved_cmd1.callspec;
+      fallback_ss.cmd.cmd_final_flags = saved_cmd1.cmd_final_flags;
+      fallback_ss.cmd.cmd_misc3_flags &= ~CMD_MISC3__DOING_YOUR_PART;
+      if (fallback_ss.people[0].id3 & ID3_ABSOLUTE_PROXIMITY_BITS) {
+         fallback_ss.clear_absolute_proximity_and_facing_bits();
+         fallback_ss.put_in_absolute_proximity_and_facing_bits();
+      }
+      fallback_ss.update_id_bits();
+
+      try {
+         uint64_t bogus_topcallflags1 = 0;
+         parse_block *bogus_parse_block = fallback_ss.cmd.parseptr;
+         if (check_for_centers_concept(bogus_topcallflags1, bogus_parse_block,
+                                       &fallback_ss.cmd)) {
+            fallback_ss.cmd.cmd_misc_flags |= CMD_MISC__NO_EXPAND_MATRIX;
+            concentric_move(&fallback_ss, &fallback_ss.cmd, nullptr,
+                            schema_concentric, modsa1, modsb1, true, false, ~0U,
+                            result);
+         }
+         else {
+            if (bogus_topcallflags1 & CFLAG1_SEQUENCE_STARTER_PROM)
+               saved_err.throw_saved_error();
+            move(&fallback_ss, false, result);
+         }
+      }
+      catch (error_flag_type) {
+         current_options = saved_opts;
+         configuration::restore_warnings(saved_warns);
+         throw;
+      }
+   }
 }
