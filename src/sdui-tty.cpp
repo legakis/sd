@@ -779,7 +779,10 @@ static bool get_user_input(const char *prompt, int which)
             goto diagnostic_error;
 
          /* Tell how bad it is, then redisplay current line. */
-         if (matches > 0) {
+         if (matcher.m_min_yield_exact_count > 1) {
+            put_line("  (use parentheses or brackets to disambiguate)\n");
+         }
+         else if (matches > 0) {
             char tempstuff[200];
 
             sprintf(tempstuff, "  (%d matches, type ! or ? for list)\n", matches);

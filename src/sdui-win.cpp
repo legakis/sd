@@ -1486,6 +1486,15 @@ void MainWindow_OnCommand(HWND hwnd, int id, HWND hwndCtl, UINT codeNotify)
       // buffer was empty and the user scrolled around, in which case the user
       // clearly meant to accept the currently highlighted item.
 
+      if (id == ENTER_INDEX && matcher.m_min_yield_exact_count > 1) {
+         MessageBox(
+            hwnd,
+            "Use parentheses or brackets to disambiguate.",
+            "Ambiguous Call",
+            MB_OK | MB_ICONINFORMATION);
+         break;
+      }
+
       if (id == ENTER_INDEX &&
           (matcher.m_user_input[0] != '\0' || !menu_moved)) break;
 

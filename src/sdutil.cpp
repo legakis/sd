@@ -2344,7 +2344,7 @@ void ui_utils::writestuff(std::string_view s)
 void ui_utils::show_match_item()
 {
    if (matcher_p->m_final_result.indent) writestuff("   ");
-   writestuff(matcher_p->m_user_input);
+   if (!matcher_p->m_show_replaces_input) writestuff(matcher_p->m_user_input);
    writestuff(matcher_p->m_full_extension);
    newline();
 }

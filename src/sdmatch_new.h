@@ -76,8 +76,16 @@ enum NewParserMenuKind {
 //      clause (`modifier_level` in `sdinit.cpp` / `sdbasic.cpp`), `open_session`
 //      at C4X may have included that call in a formation sub-menu where only
 //      that higher-level clause works.
+//   2. Engine-backed call verification (`NewParserCallbacks::verify_tree`):
+//      Pure syntax parsing, Tab/Space completion, `!` unverified listings,
+//      and AST construction are completely isolated and safe across
+//      independent instances. Only `?` verified listings and rare equal-yield
+//      exact-tie disambiguation invoke `callbacks->verify_tree()`, which calls
+//      `Sd`'s single-instance choreography engine (`configuration::history`,
+//      `parse_state`, `calling_level`). Pass `callbacks == nullptr` for pure
+//      syntactic parsing with zero engine state touched.
 
-//   2. Multi-call sequences (`a ; b ; c`): `Sd`'s `concept_sequential` is binary
+//   3. Multi-call sequences (`a ; b ; c`): `Sd`'s `concept_sequential` is binary
 //      (`fraction_info(2)`), so 3+ calls nest right-associatively as
 //      `seq(a, seq(b, c))`. Whole-call concepts (`stable`, `as couples`, etc.)
 //      work for any length, but fractional/part-based concepts (`1/3`,
@@ -121,6 +129,7 @@ struct NewParserQuery {
    const char *user_input;
    int which_commands;
    bool showing;
+   bool verify;
    bool only_extension;
    // True for Tab/Space completion; false when evaluating Enter/disambiguation.
    bool can_cache_completed;
@@ -133,6 +142,7 @@ struct NewParserQuery {
       user_input(""),
       which_commands(0),
       showing(false),
+      verify(false),
       only_extension(true),
       can_cache_completed(false),
       for_space(false),
@@ -146,6 +156,7 @@ struct NewParserOutput {
    int match_count;
    int exact_count;
    int yielding_matches;
+   int min_yield_exact_count;
    int lowest_yield_depth;
    int user_bracket_depth;
    int extended_bracket_depth;
@@ -156,11 +167,14 @@ struct NewParserOutput {
 
 struct SDLIB_API NewParserCallbacks {
    virtual ~NewParserCallbacks() {}
+   virtual bool verify_tree(const modifier_block *tree) = 0;
    virtual bool on_show_candidate(
       const match_result &cand_result,
       const char *full_extension,
       int match_count_so_far,
-      int exact_count_so_far) = 0;
+      int exact_count_so_far,
+      bool replace_input = false,
+      bool pre_verified = false) = 0;
 };
 
 class SDLIB_API NewParser {

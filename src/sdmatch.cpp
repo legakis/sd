@@ -70,6 +70,8 @@ static_assert(
 // Constructor.
 matcher_class::matcher_class() : s_modifier_active_list((modifier_block *) 0),
                                  s_modifier_inactive_list((modifier_block *) 0),
+                                 m_show_replaces_input(false),
+                                 m_min_yield_exact_count(0),
                                  m_legacy_initialized(false),
                                  m_parser_mode(e_parser_legacy),
                                  m_new_parser(nullptr),
@@ -159,6 +161,7 @@ void matcher_class::initialize_for_parse(int which_commands, bool show, bool onl
    m_exact_count = 0;
    m_showing = show;
    m_showing_has_stopped = false;
+   m_show_replaces_input = false;
    m_verify = false;
    m_lowest_yield_depth = 999;
    m_call_menu = which_commands;
@@ -168,6 +171,7 @@ void matcher_class::initialize_for_parse(int which_commands, bool show, bool onl
    m_extended_bracket_depth = 0;
    m_user_input_size = ::strlen(m_user_input);
    m_yielding_matches = 0;
+   m_min_yield_exact_count = 0;
    m_final_result.valid = false;
    m_final_result.exact = false;
    m_final_result.indent = false;
@@ -1142,6 +1146,9 @@ bool matcher_class::can_accept_enter(int matches) const
       return false;
 
    if (!subcalls_are_complete())
+      return false;
+
+   if (m_min_yield_exact_count > 1)
       return false;
 
    return true;
@@ -2700,11 +2707,18 @@ struct SessionNewParserCallbacks : public NewParserCallbacks {
 
    explicit SessionNewParserCallbacks(matcher_class &m) : matcher(m) {}
 
+   bool verify_tree(const modifier_block *tree) override
+   {
+      return matcher.verify_call_tree(tree);
+   }
+
    bool on_show_candidate(
       const match_result &cand_result,
       const char *full_extension,
       int match_count_so_far,
-      int exact_count_so_far) override
+      int exact_count_so_far,
+      bool replace_input,
+      bool pre_verified) override
    {
       if (matcher.m_showing_has_stopped) return false;
       matcher.m_final_result = cand_result;
@@ -2716,13 +2730,20 @@ struct SessionNewParserCallbacks : public NewParserCallbacks {
       matcher.m_full_extension[elen] = '\0';
       matcher.m_match_count = match_count_so_far;
       matcher.m_exact_count = exact_count_so_far;
+      matcher.m_show_replaces_input = replace_input;
 
-      bool saved_verify = matcher.m_verify;
-      if (matcher.m_final_result.match.kind == ui_command_select) {
-         matcher.m_verify = false;
+      if (pre_verified) {
+         gg77->iob88.show_match();
       }
-      if (matcher.verify_call()) gg77->iob88.show_match();
-      matcher.m_verify = saved_verify;
+      else {
+         bool saved_verify = matcher.m_verify;
+         if (matcher.m_final_result.match.kind == ui_command_select) {
+            matcher.m_verify = false;
+         }
+         if (matcher.verify_call()) gg77->iob88.show_match();
+         matcher.m_verify = saved_verify;
+      }
+      matcher.m_show_replaces_input = false;
       return !matcher.m_showing_has_stopped;
    }
 };
@@ -2799,6 +2820,7 @@ int matcher_class::match_user_input_new(
    query.user_input = m_user_input;
    query.which_commands = which_commands;
    query.showing = show;
+   query.verify = show_verify;
    query.only_extension = only_want_extension;
    query.can_cache_completed = can_cache_completed;
    query.for_space = for_space;
@@ -2815,6 +2837,7 @@ int matcher_class::match_user_input_new(
       m_match_count = out.match_count;
       m_exact_count = out.exact_count;
       m_yielding_matches = out.yielding_matches;
+      m_min_yield_exact_count = out.min_yield_exact_count;
       m_lowest_yield_depth = out.lowest_yield_depth;
       m_extended_bracket_depth = out.extended_bracket_depth;
       m_space_ok = out.space_ok;

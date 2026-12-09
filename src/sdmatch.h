@@ -171,6 +171,7 @@ public:
    int m_exact_count;              // The number of exact matches so far.
    bool m_showing;                 // We are only showing the matching patterns.
    bool m_showing_has_stopped;
+   bool m_show_replaces_input;     // True => show_match prints m_full_extension alone.
    bool m_verify;                  // True => verify calls before showing.
    int m_lowest_yield_depth;
    int m_call_menu;       // The call menu (or special negative command) that we are searching.
@@ -178,6 +179,7 @@ public:
    int m_extended_bracket_depth;
    bool m_space_ok;
    int m_yielding_matches;
+   int m_min_yield_exact_count;
    bool m_legacy_initialized;
    parser_mode_kind m_parser_mode;
    NewParser *m_new_parser;
